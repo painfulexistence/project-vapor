@@ -232,7 +232,7 @@ float3x3 inverse(float3x3 const m) {
 float2 random(uint seed) {
     uint s = seed * 747796405u + 2891336453u;
     uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return float2(float(w >> 22u) / 4294967295.0f,
+    return float2(float(w >> 22u) / 1024.0f,
                  float(w & 0x003FFFFFu) / 4194304.0f);
 }
 

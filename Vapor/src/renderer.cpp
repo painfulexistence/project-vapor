@@ -1870,7 +1870,9 @@ void Renderer::mainRenderPass() {
 
     rhi->setFragmentBuffer(7, rectLightBuffer);
     Uint32 rectLightCount = static_cast<Uint32>(rectLights.size());
-    rhi->setFragmentBytes(&rectLightCount, sizeof(Uint32), 8);
+    // Metal only: on Vulkan binding 8 aliases push offset 64 and would clobber
+    // screenSize; the count travels in spotRectCounts there.
+    if (backend == GraphicsBackend::Metal) rhi->setFragmentBytes(&rectLightCount, sizeof(Uint32), 8);
     rhi->setFragmentBuffer(9, pssmDataBuffer, 0, sizeof(PSSMRenderData));
     Uint32 gibsOn = (gibsEnabled && capabilities.raytracing && giResultTexture.isValid()) ? 1u : 0u;
     rhi->setFragmentBytes(&gibsOn, sizeof(Uint32), 10);
