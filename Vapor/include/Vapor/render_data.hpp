@@ -683,6 +683,7 @@ struct MaterialDataInput {
     Vapor::AlphaMode alphaMode = Vapor::AlphaMode::OPAQUE;
     float alphaCutoff = 0.5f;
     bool doubleSided = false;
+    bool useIBL = false;
 };
 
 } // namespace Vapor

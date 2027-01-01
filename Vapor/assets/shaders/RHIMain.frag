@@ -596,6 +596,7 @@ void main() {
         nSample.xy *= mat.normalScale;
         N = normalize(mat3(T, B, N) * nSample);
     }
+    if (!gl_FrontFacing) N = -N;  // only double-sided draws rasterize back faces
     // Orthonormal tangent frame against the (possibly mapped) N for the
     // anisotropic BRDF term. Degenerate tangent -> arbitrary basis (anisotropic
     // defaults to 0, so the exact axis is moot then).

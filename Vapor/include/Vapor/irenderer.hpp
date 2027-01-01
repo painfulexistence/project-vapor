@@ -144,6 +144,10 @@ public:
     virtual void setRenderPath(RenderPath path) {}
     virtual RenderPath getRenderPath() const { return RenderPath::Forward; }
 
+    // Draw scene geometry through GPU-culled task/mesh shaders, optionally with
+    // Hi-Z occlusion. Returns false (and changes nothing) where unsupported.
+    virtual bool setMeshletRendering(bool /*enabled*/, bool /*occlusion*/ = false) { return false; }
+
     // ---- UI --------------------------------------------------------------
     virtual bool initUI() { return false; }
     virtual std::shared_ptr<Vapor::DebugDraw> getDebugDraw() { return nullptr; }

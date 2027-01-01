@@ -18,6 +18,14 @@
 //
 // Controls: WASD move, R/F up/down, IJKL look, LShift sprint, Esc quit; click a
 // model in the picker. (--vulkan / --metal pick the backend.)
+//
+// Options:
+//   <file.glb>            open this model first (any path)
+//   --meshlets            GPU-driven task/mesh shader path (for large scenes)
+//   --occlusion           ... with Hi-Z occlusion culling
+//   --eye x,y,z           start position          --look yaw,pitch  in degrees
+//   --screenshot out.png  write one frame without the UI, print its CPU cost, and quit
+//   --frames n            ... after n frames (default 60: the sky's IBL bake is done)
 // ============================================================================
 
 #include "Vapor/asset_manager.hpp"
@@ -31,12 +39,16 @@
 #include "Vapor/systems.hpp"
 
 #include <SDL3/SDL.h>
+#include <cstdio>
 #include <cstring>
 #include <entt/entt.hpp>
+#include <filesystem>
 #include <fmt/core.h>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <limits>
 #include <memory>
+#include <stb_image_write.h>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -101,6 +113,7 @@ entt::entity importModel(entt::registry& registry, RenderScene& scene, const std
         fmt::print(stderr, "GLTFViewer: failed to import '{}'\n", path);
         return entt::null;
     }
+    for (const auto& material : bp.materials) material->useIBL = true;
     size_t verts = 0;
     for (const auto& mesh : bp.meshes)
         if (mesh) verts += mesh->vertices.size();
@@ -131,12 +144,44 @@ void destroyModel(entt::registry& reg, entt::entity root) {
         if (reg.valid(e)) reg.destroy(e);
 }
 
+// Diagonal of the world bounds of everything that draws, for the far plane.
+float worldExtent(entt::registry& reg) {
+    Vapor::TransformSystem::update(reg);
+    glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+    reg.view<Vapor::TransformComponent, Vapor::MeshRendererComponent>().each([&](auto& transform, auto& renderer) {
+        for (const auto& mesh : renderer.meshes) {
+            const glm::vec3 center = (mesh->localAABBMin + mesh->localAABBMax) * 0.5f;
+            const glm::vec3 half = mesh->localAABBMax - center;
+            const glm::mat3 m(transform.worldTransform);
+            const glm::vec3 c = glm::vec3(transform.worldTransform * glm::vec4(center, 1.0f));
+            const glm::vec3 h = glm::abs(m[0]) * half.x + glm::abs(m[1]) * half.y + glm::abs(m[2]) * half.z;
+            lo = glm::min(lo, c - h);
+            hi = glm::max(hi, c + h);
+        }
+    });
+    return lo.x <= hi.x ? glm::length(hi - lo) : 0.0f;
+}
+
 }  // namespace
 
 auto main(int argc, char* args[]) -> int {
     bool wantVulkan = false;
+    bool meshlets = false, occlusion = false;
+    glm::vec3 eye(3.0f, 2.5f, 5.0f);
+    float yaw = 120.0f, pitch = 12.0f;  // back toward the origin, slightly down
+    std::string openFirst, screenshotPath;
+    unsigned long long screenshotFrame = 60;
     for (int i = 1; i < argc; i++) {
-        if (std::strcmp(args[i], "--vulkan") == 0) wantVulkan = true;
+        const std::string arg = args[i];
+        const char* value = i + 1 < argc ? args[i + 1] : "";
+        if (arg == "--vulkan") wantVulkan = true;
+        else if (arg == "--meshlets") meshlets = true;
+        else if (arg == "--occlusion") meshlets = occlusion = true;
+        else if (arg == "--eye") i += std::sscanf(value, "%f,%f,%f", &eye.x, &eye.y, &eye.z) == 3;
+        else if (arg == "--look") i += std::sscanf(value, "%f,%f", &yaw, &pitch) == 2;
+        else if (arg == "--screenshot") screenshotPath = args[++i < argc ? i : argc - 1];
+        else if (arg == "--frames") i += std::sscanf(value, "%llu", &screenshotFrame) == 1;
+        else if (arg[0] != '-') openFirst = arg;
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -185,6 +230,9 @@ auto main(int argc, char* args[]) -> int {
         return 1;
     }
 
+    if (meshlets && !renderer->setMeshletRendering(true, occlusion))
+        fmt::print(stderr, "GLTFViewer: no mesh shader support here, drawing without --meshlets\n");
+
     auto scene = std::make_shared<RenderScene>("gltfviewer");
     renderer->stage(scene);
 
@@ -194,7 +242,8 @@ auto main(int argc, char* args[]) -> int {
     // The model lives in one swappable slot driven by the ImGui picker below.
     // maxDepth=1 lists top-level models plus a sub-folder's entry file
     // (e.g. Sponza/Sponza.gltf) without descending into a model folder's parts.
-    const std::vector<std::string> models = FileSystem::instance().list("models", "gltf;glb", 1);
+    std::vector<std::string> models = FileSystem::instance().list("models", "gltf;glb", 1);
+    if (!openFirst.empty()) models.insert(models.begin(), std::filesystem::absolute(openFirst).string());
     entt::entity modelRoot = entt::null;
     int currentIndex = -1;   // model currently on screen
     int selectedIndex = -1;  // set by the picker; applied before the next frame
@@ -209,6 +258,16 @@ auto main(int argc, char* args[]) -> int {
             modelRoot = entt::null;
         }
         modelRoot = importModel(registry, *scene, models[idx], models[idx]);
+        // A model that brings its own sun replaces the viewer's.
+        const bool ownSun = registry.view<Vapor::DirectionalLightComponent>(
+            entt::exclude<Vapor::SunComponent>).begin() != registry.view<Vapor::DirectionalLightComponent>(
+            entt::exclude<Vapor::SunComponent>).end();
+        for (auto sun : registry.view<Vapor::SunComponent>()) {
+            if (ownSun) registry.emplace_or_replace<Vapor::InactiveComponent>(sun);
+            else registry.remove<Vapor::InactiveComponent>(sun);
+        }
+        registry.view<Vapor::VirtualCameraComponent>().each(
+            [&](auto& cam) { cam.far = glm::max(500.0f, worldExtent(registry)); });
         // importModel appended the new geometry to the staging lists; upload it.
         renderer->stage(scene);
         scene->stagedMeshes.clear();
@@ -241,12 +300,12 @@ auto main(int argc, char* args[]) -> int {
         auto& cam = registry.emplace<Vapor::VirtualCameraComponent>(camEntity);
         cam.isActive = true;
         cam.aspect = (windowHeight > 0) ? float(windowWidth) / float(windowHeight) : 1.0f;
-        cam.position = glm::vec3(3.0f, 2.5f, 5.0f);
+        cam.position = eye;
         auto& fly = registry.emplace<Vapor::FlyCameraComponent>(camEntity);
         fly.moveSpeed = 4.0f;
         fly.rotateSpeed = 90.0f;
-        fly.yaw = 120.0f;   // look back toward the origin
-        fly.pitch = 12.0f;  // slightly down
+        fly.yaw = yaw;
+        fly.pitch = pitch;
     }
 
     // Load the first model as the initial view (swapTo stages it); the ImGui
@@ -279,6 +338,7 @@ auto main(int argc, char* args[]) -> int {
 
     auto& inputManager = engineCore->getInputManager();
     bool quit = false;
+    Uint64 frame = 0;
     float time = SDL_GetTicks() / 1000.0f;
 
     while (!quit) {
@@ -343,10 +403,22 @@ auto main(int argc, char* args[]) -> int {
 
         renderer->beginFrame(camData);
         ImGui::NewFrame();
-        renderer->invokeImGuiCallback();
+        if (screenshotPath.empty()) renderer->invokeImGuiCallback();
+        const Uint64 drawStart = SDL_GetTicksNS();
         renderer->draw(registry, scene, tempCamera);
+        const double drawMs = double(SDL_GetTicksNS() - drawStart) * 1e-6;
         ImGui::Render();
         renderer->endFrame();
+
+        if (++frame == screenshotFrame && !screenshotPath.empty()) {
+            renderer->readPixelsAsync([&, drawMs](const GpuImageData& img) {
+                std::vector<uint8_t> rgba = img.data;  // the swapchain is BGRA
+                for (size_t i = 0; i < rgba.size(); i += 4) std::swap(rgba[i], rgba[i + 2]);
+                stbi_write_png(screenshotPath.c_str(), img.width, img.height, 4, rgba.data(), img.width * 4);
+                fmt::print("{}: {}x{}, draw() {:.2f} ms on the CPU\n", screenshotPath, img.width, img.height, drawMs);
+                quit = true;
+            });
+        }
     }
 
     engineCore->shutdown();

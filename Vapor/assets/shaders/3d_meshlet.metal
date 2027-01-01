@@ -18,7 +18,8 @@ using namespace metal;
 //
 // Buffer indices (RHI setVertexBuffer routes to BOTH object and mesh stages for
 // mesh pipelines): 0=camera, 2=instances, 3=meshlets, 4=meshletVertices,
-// 5=meshletTriangles(u8), 6=meshletBounds, 7=merged VB, 8=params (setVertexBytes).
+// 5=meshletTriangles(u8), 6=meshletBounds, 7=merged VB, 8=params, 10=occlusion
+// params (setVertexBytes), 11=task list written by 3d_meshlet_cull.metal, 12=views.
 
 // CameraData / InstanceData come from 3d_common.metal (identical layout).
 
@@ -51,13 +52,14 @@ struct MeshletBounds {
 
 // Mirror of the Vulkan push constants (setVertexBytes binding 8).
 struct MeshletParams {
-    uint instanceID;
-    uint meshletOffset;
-    uint meshletCount;
+    uint listIndex;        // 0 = single-sided, 1 = double-sided
+    uint listBase;         // first record of the list in taskData
+    uint viewIndex;        // 0 = camera, 1..4 = shadow views
     float errorThreshold;  // screen fraction (pixel error / screen height)
 };
 
 struct MeshletPayload {
+    uint instanceID;
     uint meshletIndices[32];
 };
 
@@ -126,22 +128,27 @@ static bool meshletOccludedByHiZ(device const CameraData& cam, float3 aabbMin, f
     device const InstanceData*  instances [[buffer(2)]],
     device const MeshletBounds* bounds    [[buffer(6)]],
     constant MeshletParams&     params    [[buffer(8)]],
+    device const uint4*         taskData  [[buffer(11)]],
+    device const MeshletView*   views     [[buffer(12)]],
     // Hi-Z occlusion (main pass only; the pre-pass binds occ with
     // occlusionEnabled 0 so the pyramid it FEEDS is complete). buffer(9) is left
     // free for the survivor-stats counter on its own branch.
     constant MeshletOccParams&  occ        [[buffer(10)]],
     texture2d<float>            hiz        [[texture(0)]],
     sampler                     hizSampler [[sampler(0)]],
-    uint tid [[thread_position_in_threadgroup]],
-    uint gid [[threadgroup_position_in_grid]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 gid [[threadgroup_position_in_grid]]
 ) {
     // Per-lane visibility test — one meshlet per thread.
-    uint local = gid * 32u + tid;
-    uint mi = params.meshletOffset + local;
+    // The grid is rounded up to whole rows, so its tail has no record.
+    uint record = gid.y * kTaskGridWidth + gid.x;
+    uint4 task = record < taskData[params.listIndex].w ? taskData[params.listBase + record] : uint4(0u);
+    uint mi = task.y + tid;
     bool visible = false;
-    if (local < params.meshletCount) {
+    if (tid < task.z) {
         MeshletBounds b = bounds[mi];
-        float4x4 model = instances[params.instanceID].model;
+        device const InstanceData& inst = instances[task.x];
+        float4x4 model = inst.model;
         float maxScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
 
         // Debug bypass: a negative threshold means "emit everything" — skips
@@ -149,17 +156,19 @@ static bool meshletOccludedByHiZ(device const CameraData& cam, float3 aabbMin, f
         // from culling problems.
         bool cullBypass = params.errorThreshold < 0.0;
 
-        // Frustum: world-space sphere vs the camera planes.
+        // Frustum: world-space sphere vs the view's planes.
         float3 wc = (model * float4(b.cullSphere.xyz, 1.0)).xyz;
         float wr = b.cullSphere.w * maxScale;
         visible = true;
         for (int i = 0; i < 6 && !cullBypass; ++i) {
-            float4 plane = cam.frustumPlanes[i];
+            float4 plane = views[params.viewIndex].frustumPlanes[i];
             if (dot(plane.xyz, wc) + plane.w < -wr) { visible = false; break; }
         }
 
-        // Backface cone (meshopt): cull when the whole cluster faces away.
-        if (visible && !cullBypass && b.coneAxisCutoff.w < 1.0) {
+        // Backface cone (meshopt): cull when the whole cluster faces away from
+        // the camera. Shadow views draw back faces, so they skip it.
+        if (visible && !cullBypass && params.viewIndex == 0u &&
+            (inst.meshletCount & kInstanceDoubleSided) == 0u && b.coneAxisCutoff.w < 1.0) {
             float3 apexW = (model * float4(b.coneApex.xyz, 1.0)).xyz;
             float3 axisW = normalize(float3x3(model[0].xyz, model[1].xyz, model[2].xyz) * b.coneAxisCutoff.xyz);
             if (dot(normalize(apexW - cam.position), axisW) >= b.coneAxisCutoff.w) {
@@ -168,11 +177,13 @@ static bool meshletOccludedByHiZ(device const CameraData& cam, float3 aabbMin, f
         }
 
         // Two-sphere LOD cut: parent too coarse AND this cluster fine enough.
+        // LOD off for this instance -> threshold 0 keeps only the finest clusters.
         if (visible && !cullBypass) {
+            float threshold = (inst.meshletCount & kInstanceMeshletLod) != 0u ? params.errorThreshold : 0.0;
             bool parentTooCoarse =
-                projectError(b.parentSphere, b.parentError, model, maxScale, cam) > params.errorThreshold;
+                projectError(b.parentSphere, b.parentError, model, maxScale, cam) > threshold;
             bool thisFineEnough = (b.refined < 0) ||
-                (projectError(b.lodSphere, b.lodError, model, maxScale, cam) <= params.errorThreshold);
+                (projectError(b.lodSphere, b.lodError, model, maxScale, cam) <= threshold);
             visible = parentTooCoarse && thisFineEnough;
         }
 
@@ -208,13 +219,15 @@ static bool meshletOccludedByHiZ(device const CameraData& cam, float3 aabbMin, f
     }
     uint count = simd_sum(vote);
     if (tid == 0u) {
+        payload.instanceID = task.x;
         grid.set_threadgroups_per_grid(uint3(count, 1u, 1u));
     }
 }
 
 struct MeshletVertexOut {
     float4 position [[position]];
-    float3 color;
+    float3 color;        // per-meshlet debug color
+    float3 tint;         // instance color x vertex color (linear)
     float3 worldNormal;  // for the depth+normal pre-pass MRT (real path only)
     float2 uv;           // material-table sampling (real path only)
     float3 worldPosition;// PBR shade: view dir + point/spot/rect lights (real path)
@@ -271,6 +284,7 @@ static float3 hashColor(uint x) {
     device const uchar*        meshletTriangles [[buffer(5)]],
     device const VertexData*   vertices         [[buffer(7)]],
     constant MeshletParams&    params           [[buffer(8)]],
+    device const MeshletView*  views            [[buffer(12)]],
     uint tid [[thread_position_in_threadgroup]],
     uint gid [[threadgroup_position_in_grid]]
 ) {
@@ -333,7 +347,7 @@ static float3 hashColor(uint x) {
     if (params.errorThreshold <= -5.5) {
         uint mi = payload.meshletIndices[gid];
         Meshlet m = meshlets[mi];
-        float4x4 model = instances[params.instanceID].model;
+        float4x4 model = instances[payload.instanceID].model;
         float4x4 viewProj = cam.proj * cam.view;
         for (uint v = tid; v < m.vertexCount; v += 64u) {
             uint vi = meshletVertices[m.vertexOffset + v];
@@ -370,7 +384,7 @@ static float3 hashColor(uint x) {
         uint mi = payload.meshletIndices[gid];
         Meshlet m = meshlets[mi];
         uint vi = meshletVertices[m.vertexOffset];
-        float4x4 model = instances[params.instanceID].model;
+        float4x4 model = instances[payload.instanceID].model;
         float4 clip = cam.proj * cam.view * model * float4(float3(vertices[vi].position), 1.0);
         float3 ndc = clip.xyz / clip.w;
         bool front = clip.w > 0.0;
@@ -497,10 +511,10 @@ static float3 hashColor(uint x) {
     // matching the reference implementation's emission pattern exactly.
 
     // Transform in the SAME associativity as the pre-pass / main vertex shader:
-    // world = model * pos, clip = proj * view * world (a fused MVP rounds
+    // world = model * pos, clip = viewProj * world (a fused MVP rounds
     // differently and can trip the main pass's LessOrEqual depth test).
-    float4x4 model = instances[params.instanceID].model;
-    float4x4 viewProj = cam.proj * cam.view;
+    float4x4 model = instances[payload.instanceID].model;
+    float4x4 viewProj = views[params.viewIndex].viewProj;
     float3x3 model33 = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     float3x3 normalMatrix = transpose(inverse(model33));
     float3 color = hashColor(mi);
@@ -511,6 +525,7 @@ static float3 hashColor(uint x) {
         float4 wp = model * float4(float3(vertices[vi].position), 1.0);
         vout.position = viewProj * wp;
         vout.color = color;
+        vout.tint = instances[payload.instanceID].color.rgb * unpack_unorm4x8_to_float(vertices[vi].color).rgb;
         vout.worldNormal = normalMatrix * float3(vertices[vi].normal.xyz);
         // Tangent: same normalMatrix transform as the PBR vertex shader; carry
         // the glTF handedness sign in .w for the bitangent.
@@ -525,7 +540,7 @@ static float3 hashColor(uint x) {
         vout.localNormal = float3(vertices[vi].normal.xyz);
         // Same materialID the PBR path reads (instances[iid].materialID). Constant
         // across the meshlet's instance, so [[flat]] on the varying.
-        vout.materialID = instances[params.instanceID].materialID;
+        vout.materialID = instances[payload.instanceID].materialID;
         output.set_vertex(tid, vout);
     }
     if (tid < m.triangleCount) {
@@ -638,6 +653,7 @@ struct MeshletShadeFlags {
 struct MeshletTileParams { uint gridX; uint gridY; uint gridZ; float screenW; float screenH; };
 
 fragment float4 fragmentMain(MeshletVertexOut in [[stage_in]],
+                             bool frontFacing [[front_facing]],
                              constant uint&              shadeMode  [[buffer(0)]],
                              constant CameraData&        camera     [[buffer(1)]],
                              const device MaterialData*  materials  [[buffer(2)]],
@@ -714,7 +730,7 @@ fragment float4 fragmentMain(MeshletVertexOut in [[stage_in]],
     }
 
     Surface surf;
-    surf.color      = srgbToLinear(baseColor.rgb * material.baseColorFactor.rgb);
+    surf.color      = srgbToLinear(baseColor.rgb * material.baseColorFactor.rgb) * in.tint;
     surf.ao         = tex.occlusion.sample(s, in.uv).r * material.occlusionStrength;
     surf.roughness  = tex.roughness.sample(s, in.uv).g * material.roughnessFactor;
     surf.metallic   = tex.metallic.sample(s, in.uv).b * material.metallicFactor;
@@ -730,7 +746,7 @@ fragment float4 fragmentMain(MeshletVertexOut in [[stage_in]],
 
     // TBN normal mapping (same construction as the PBR fragment, degenerate
     // tangent guard included — the two modes must shade identically).
-    float3 N = normalize(in.worldNormal);
+    float3 N = normalize(frontFacing ? in.worldNormal : -in.worldNormal);
     float3 T = in.worldTangent.xyz;
     float3 B = float3(0.0);
     float3 norm = N;
@@ -834,12 +850,13 @@ struct MeshletPrePassOutput {
 // clear color (the reported plant-leaf bug).
 fragment MeshletPrePassOutput fragmentPrePass(
     MeshletVertexOut in [[stage_in]],
+    bool frontFacing [[front_facing]],
     constant uint& alphaMask [[buffer(0)]],
     const device MaterialData* materials [[buffer(2)]],
     const device MeshletMaterialTexs* materialTexs [[buffer(13)]]
 ) {
     MeshletPrePassOutput out;
-    out.normal = float4(normalize(in.worldNormal), 1.0);
+    out.normal = float4(normalize(frontFacing ? in.worldNormal : -in.worldNormal), 1.0);
     if (alphaMask != 0u) {
         constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
         MaterialData m = materials[in.materialID];
@@ -853,6 +870,22 @@ fragment MeshletPrePassOutput fragmentPrePass(
         out.albedo = float4(in.color, 1.0);  // no material bind: per-meshlet color
     }
     return out;
+}
+
+// Shadow maps: depth only, with the same cutout as the pre-pass.
+fragment void fragmentShadow(
+    MeshletVertexOut in [[stage_in]],
+    constant uint& alphaMask [[buffer(0)]],
+    const device MaterialData* materials [[buffer(2)]],
+    const device MeshletMaterialTexs* materialTexs [[buffer(13)]]
+) {
+    if (alphaMask == 0u) return;
+    constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+    MaterialData m = materials[in.materialID];
+    float cutoff = m.emissiveFactor.a;
+    if (cutoff > 0.0 && materialTexs[in.materialID].albedo.sample(s, in.uv).a * m.baseColorFactor.a < cutoff) {
+        discard_fragment();
+    }
 }
 
 #if MESHLET_DEBUG_PROBES

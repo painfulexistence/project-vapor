@@ -11,6 +11,7 @@ layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec2 inUV;
 layout(location = 2) in vec3 inNormal;
 layout(location = 3) in vec4 inTangent;
+layout(location = 4) in vec4 inColor;
 
 layout(location = 0) out vec3 fragPos;
 layout(location = 1) out vec2 fragUV;
@@ -79,7 +80,7 @@ void main() {
     fragPos = vec3(model * vec4(inPosition, 1.0));
     fragUV = inUV;
     fragMaterialID = inst.materialID;
-    instanceColor = inst.color;
+    instanceColor = inst.color * inColor;
 
     gl_Position = cam.proj * cam.view * vec4(fragPos, 1.0);
 }

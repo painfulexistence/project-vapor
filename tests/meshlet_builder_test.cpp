@@ -88,6 +88,23 @@ TEST_CASE("MeshletBuilder - grid produces a valid cluster-LOD DAG", "[meshlet]")
     }
 }
 
+TEST_CASE("MeshletBuilder - without LOD only the source triangles are built", "[meshlet]") {
+    Mesh mesh = makeGrid(64);
+    MeshletBuilder::build(mesh, /*lod=*/false);
+    const MeshletData& md = mesh.meshletData;
+    REQUIRE(md.isBuilt());
+    CHECK(md.lodLevelCount == 1);
+
+    size_t triangles = 0;
+    for (size_t i = 0; i < md.meshlets.size(); ++i) {
+        triangles += md.meshlets[i].triangleCount;
+        // The task shader's LOD cut must keep every one of them at any distance.
+        CHECK(md.bounds[i].refined < 0);
+        CHECK(md.bounds[i].parentError > 1e30f);
+    }
+    CHECK(triangles == mesh.indices.size() / 3);
+}
+
 TEST_CASE("MeshletBuilder - degenerate inputs don't crash", "[meshlet]") {
     SECTION("empty mesh") {
         Mesh mesh;

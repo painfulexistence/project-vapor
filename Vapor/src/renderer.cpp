@@ -113,7 +113,7 @@ void Renderer::initialize(std::unique_ptr<RHI> rhiPtr, GraphicsBackend backendTy
     // Material data buffer - stores array of all materials (used by shader at
     // binding 1). Load-time content, not rewritten per frame — unslotted.
     BufferDesc materialBufferDesc;
-    materialBufferDesc.size = sizeof(Vapor::MaterialData) * MAX_INSTANCES;  // Reserve space for max materials
+    materialBufferDesc.size = sizeof(Vapor::MaterialData) * MAX_MATERIALS;  // Reserve space for max materials
     materialBufferDesc.usage = BufferUsage::Uniform;
     materialBufferDesc.memoryUsage = MemoryUsage::CPUtoGPU;
     materialUniformBuffer = rhi->createBuffer(materialBufferDesc);
@@ -136,22 +136,7 @@ void Renderer::initialize(std::unique_ptr<RHI> rhiPtr, GraphicsBackend backendTy
     spotLightBufferDesc.memoryUsage = MemoryUsage::CPUtoGPU;
     createFrameSlottedBuffer(spotLightBuffer, spotLightBufferDesc);
 
-    BufferDesc instanceDataBufferDesc;
-    instanceDataBufferDesc.size = sizeof(Vapor::InstanceData) * MAX_INSTANCES;
-    instanceDataBufferDesc.usage = BufferUsage::Uniform;
-    instanceDataBufferDesc.memoryUsage = MemoryUsage::CPUtoGPU;
-    createFrameSlottedBuffer(instanceDataBuffer, instanceDataBufferDesc);
-
-    // GPU-driven rendering: indirect draw args produced by the cull compute pass
-    // (one DrawCommand per instance). Frame-slotted like instanceDataBuffer so
-    // the compute writes and indirect draw of a frame use the same slot.
-    BufferDesc gpuCullArgsBufferDesc;
-    gpuCullArgsBufferDesc.size = sizeof(Vapor::DrawCommand) * MAX_INSTANCES;
-    gpuCullArgsBufferDesc.usage = BufferUsage::Indirect;
-    gpuCullArgsBufferDesc.memoryUsage = MemoryUsage::CPUtoGPU;
-    createFrameSlottedBuffer(gpuCullArgsBuffer, gpuCullArgsBufferDesc);
-    // Frustum-only cull output for the GPU-driven pre-pass (same layout).
-    createFrameSlottedBuffer(prepassCullArgsBuffer, gpuCullArgsBufferDesc);
+    ensureInstanceCapacity(5000);
 
     // Render-to-texture view: its own camera/instance buffers (see renderer.hpp
     // note — the shared ones are overwritten by the main draw later in the same
@@ -161,12 +146,6 @@ void Renderer::initialize(std::unique_ptr<RHI> rhiPtr, GraphicsBackend backendTy
     rttCamDesc.usage = BufferUsage::Uniform;
     rttCamDesc.memoryUsage = MemoryUsage::CPUtoGPU;
     createFrameSlottedBuffer(rttCameraBuffer, rttCamDesc);
-
-    BufferDesc rttInstDesc;
-    rttInstDesc.size = sizeof(Vapor::InstanceData) * MAX_INSTANCES;
-    rttInstDesc.usage = BufferUsage::Uniform;
-    rttInstDesc.memoryUsage = MemoryUsage::CPUtoGPU;
-    createFrameSlottedBuffer(rttInstanceBuffer, rttInstDesc);
 
     // Shader-contract buffers (clusters / rect lights / PSSM), neutral-filled.
     // See the "Full PBR shader contract" note in renderer.hpp.
@@ -495,8 +474,8 @@ void Renderer::initialize(std::unique_ptr<RHI> rhiPtr, GraphicsBackend backendTy
     initPostProcessing();
 
     // Reserve space for per-frame data
-    frameDrawables.reserve(MAX_INSTANCES);
-    visibleDrawables.reserve(MAX_INSTANCES);
+    frameDrawables.reserve(instanceCapacity);
+    visibleDrawables.reserve(instanceCapacity);
     directionalLights.reserve(maxDirectionalLights);
     pointLights.reserve(maxPointLights);
 
@@ -574,7 +553,7 @@ void Renderer::registerStatsSources() {
         if (void* mapped = rhi->mapBuffer(gpuCullArgsBuffer)) {
             const auto* cmds = static_cast<const Vapor::DrawCommand*>(mapped);
             Uint32 visible = 0;
-            const Uint32 n = std::min<Uint32>(totalInstanceCount, MAX_INSTANCES);
+            const Uint32 n = totalInstanceCount;
             for (Uint32 i = 0; i < n; ++i) visible += (cmds[i].instanceCount != 0) ? 1u : 0u;
             const Vapor::DrawCommand& c = cmds[0];  // instance 0 = first material range's start
             s.add("visible", visible);
@@ -658,6 +637,46 @@ void Renderer::createFrameSlottedBuffer(BufferHandle& alias, const BufferDesc& d
     // current frame's slot so the first rotation doesn't reuse it.
     alias = sb.slots[frameSlotIndex];
     frameSlottedBuffers.push_back(sb);
+}
+
+void Renderer::resizeFrameSlottedBuffer(BufferHandle& alias, const BufferDesc& desc) {
+    auto it = std::find_if(frameSlottedBuffers.begin(), frameSlottedBuffers.end(),
+                           [&](const FrameSlottedBuffer& sb) { return sb.alias == &alias; });
+    if (it != frameSlottedBuffers.end()) {
+        for (auto& slot : it->slots) rhi->destroyBuffer(slot);  // deferred past in-flight frames
+        frameSlottedBuffers.erase(it);
+    }
+    createFrameSlottedBuffer(alias, desc);
+}
+
+// Grow every per-instance buffer to hold `count` instances. Doubles, so a
+// streaming scene settles after a few frames.
+void Renderer::ensureInstanceCapacity(Uint32 count) {
+    if (count <= instanceCapacity) return;
+    instanceCapacity = std::max(count, instanceCapacity * 2);
+
+    BufferDesc instances;
+    instances.size = sizeof(Vapor::InstanceData) * instanceCapacity;
+    instances.usage = BufferUsage::Uniform;
+    instances.memoryUsage = MemoryUsage::CPUtoGPU;
+    resizeFrameSlottedBuffer(instanceDataBuffer, instances);
+    resizeFrameSlottedBuffer(rttInstanceBuffer, instances);
+
+    // Indirect draw args written by the cull compute pass, one DrawCommand per
+    // instance: main pass, and the frustum-only cull of the GPU-driven pre-pass.
+    // Frame-slotted like instanceDataBuffer so the compute writes and indirect
+    // draw of a frame use the same slot.
+    BufferDesc args;
+    args.size = sizeof(Vapor::DrawCommand) * instanceCapacity;
+    args.usage = BufferUsage::Indirect;
+    args.memoryUsage = MemoryUsage::CPUtoGPU;
+    resizeFrameSlottedBuffer(gpuCullArgsBuffer, args);
+    resizeFrameSlottedBuffer(prepassCullArgsBuffer, args);
+
+    if (sceneICB.isValid()) {  // recreated at the new size by gpuCullPass
+        rhi->destroyIndirectCommandBuffer(sceneICB);
+        sceneICB = {};
+    }
 }
 
 // Out-of-line so the unique_ptr<RmlRendererRHI> deleter is instantiated here,
@@ -852,7 +871,7 @@ MeshId Renderer::registerMesh(const std::vector<Vapor::VertexData>& vertices,
         tmp.vertices = vertices;
         tmp.indices = indices;
         tmp.primitiveMode = Vapor::PrimitiveMode::TRIANGLES;
-        MeshletBuilder::build(tmp);
+        MeshletBuilder::build(tmp, meshletLodEnabled);
         if (tmp.meshletData.isBuilt()) {
             builtMeshlets = std::move(tmp.meshletData);
             meshletData = &builtMeshlets;
@@ -929,6 +948,7 @@ MaterialId Renderer::registerMaterial(const MaterialDataInput& materialData) {
     material.alphaMode = materialData.alphaMode;
     material.alphaCutoff = materialData.alphaCutoff;
     material.doubleSided = materialData.doubleSided;
+    material.useIBL = materialData.useIBL;
 
     // Register textures
     Uint32 flags = 0;
@@ -973,7 +993,7 @@ MaterialId Renderer::registerMaterial(const MaterialDataInput& materialData) {
         material.emissiveTexture = getOrCreateTexture(materialData.emissiveMap);
         flags |= HAS_EMISSIVE_MAP;
     } else {
-        material.emissiveTexture = defaultBlackTexture;
+        material.emissiveTexture = defaultWhiteTexture;  // emissiveFactor alone decides (0 by default)
     }
 
     if (materialData.alphaMode == Vapor::AlphaMode::BLEND) {
@@ -1627,8 +1647,9 @@ void Renderer::updateBuffers() {
     // drawables are packed FIRST (ids 0..V-1) so the main/pre-pass indexing
     // and buffer-range binds keep their existing meaning; culled drawables'
     // instances follow after.
-    drawableToInstanceID.clear();
-    std::vector<Vapor::InstanceData> instanceData;
+    ensureInstanceCapacity(static_cast<Uint32>(frameDrawables.size()));
+    drawableToInstanceID.assign(frameDrawables.size(), kNoInstance);
+    instanceData.clear();
     instanceData.reserve(frameDrawables.size());
     Uint32 instanceID = 0;
 
@@ -1656,11 +1677,18 @@ void Renderer::updateBuffers() {
     if (bindlessMDI || gpuDrivenMeshlet()) ensureBindlessMaterialTable();
     m_materialRanges.clear();
 
+    std::array<Uint32, 2> meshletRecords{};  // single-, double-sided: an upper bound per list
     auto appendInstance = [&](Uint32 drawableIdx) {
         const Drawable& drawable = frameDrawables[drawableIdx];
         const RenderMesh& mesh = meshes[drawable.mesh];
+        const bool doubleSided = drawable.material < materials.size() && materials[drawable.material].doubleSided;
 
         Vapor::InstanceData instance;
+        instance.meshletOffset = mesh.meshletOffset;
+        instance.meshletCount = mesh.meshletCount | (doubleSided ? Vapor::kInstanceDoubleSided : 0u) |
+                                (drawable.castShadow ? Vapor::kInstanceCastShadow : 0u) |
+                                (mesh.meshletLodEnabled ? Vapor::kInstanceMeshletLod : 0u);
+        meshletRecords[doubleSided ? 1 : 0] += (mesh.meshletCount + 31) / 32;
         instance.model = drawable.transform;
         instance.color = drawable.color;
         instance.vertexOffset = mdi ? mesh.vertexOffset : 0;  // into merged buffer (MDI) or 0 (per-mesh)
@@ -1692,7 +1720,6 @@ void Renderer::updateBuffers() {
         MaterialId curMat = UINT32_MAX;
         Uint32 rangeStart = 0;
         for (Uint32 idx : order) {
-            if (instanceID >= MAX_INSTANCES) break;
             MaterialId m = frameDrawables[idx].material;
             if (m != curMat) {
                 if (curMat != UINT32_MAX)
@@ -1706,8 +1733,8 @@ void Renderer::updateBuffers() {
             m_materialRanges.push_back({curMat, {rangeStart, instanceID - rangeStart}});
     } else {
         for (Uint32 drawableIdx : visibleDrawables) appendInstance(drawableIdx);
-        for (Uint32 i = 0; i < frameDrawables.size() && instanceID < MAX_INSTANCES; i++) {
-            if (drawableToInstanceID.find(i) == drawableToInstanceID.end()) appendInstance(i);
+        for (Uint32 i = 0; i < frameDrawables.size(); i++) {
+            if (drawableToInstanceID[i] == kNoInstance) appendInstance(i);
         }
     }
     totalInstanceCount = instanceID;
@@ -1715,6 +1742,27 @@ void Renderer::updateBuffers() {
     if (!instanceData.empty()) {
         rhi->updateBuffer(instanceDataBuffer, instanceData.data(), 0,
                           instanceData.size() * sizeof(Vapor::InstanceData));
+    }
+
+    if (meshletPathActive()) {
+        meshletDoubleSidedBase = 2 + meshletRecords[0];
+        // 256 = the largest storage-buffer offset alignment Vulkan allows.
+        const size_t listBytes = (meshletDoubleSidedBase + meshletRecords[1]) * sizeof(glm::uvec4);
+        meshletListStride = (listBytes + 255) & ~size_t(255);
+        if (meshletListStride * kMeshletListCount > meshletTaskBufferSize) {
+            meshletTaskBufferSize = meshletListStride * kMeshletListCount * 2;
+            BufferDesc tasks;
+            tasks.size = meshletTaskBufferSize;
+            tasks.usage = BufferUsage::Indirect;
+            tasks.memoryUsage = MemoryUsage::CPUtoGPU;
+            resizeFrameSlottedBuffer(meshletTaskBuffer, tasks);
+        }
+        // Empty lists: a 256-wide draw grid with no rows and no records yet.
+        const glm::uvec4 emptyHeaders[2] = { glm::uvec4(256, 0, 1, 0), glm::uvec4(256, 0, 1, 0) };
+        for (Uint32 list = 0; list < kMeshletListCount; ++list) {
+            rhi->updateBuffer(meshletTaskBuffer, emptyHeaders, list * meshletListStride, sizeof(emptyHeaders));
+        }
+        updateMeshletView(kViewCamera, currentCamera.proj * currentCamera.view);
     }
 
     // (No CPU-side cluster upload: the LightCulling compute pass produces the
@@ -1786,7 +1834,7 @@ void Renderer::mainRenderPass() {
     // Binding 0: CameraData
     rhi->setVertexBuffer(0, cameraUniformBuffer, 0, sizeof(CameraRenderData));
     // Binding 1: MaterialData array (all materials)
-    rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+    rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
     // Binding 2: InstanceData array. Range = ALL uploaded instances, not just
     // the CPU-visible prefix: the GPU-driven paths (Indirect per-object + MDI)
     // index instances[] up to totalInstanceCount, and a visible-only range makes
@@ -1811,7 +1859,7 @@ void Renderer::mainRenderPass() {
     // through inter-stage (Metal per-vertex-output overflow at 112 bytes). This
     // no-ops on Vulkan (binding 11 >= BINDINGS_PER_SET; RHIMain.frag reads
     // materials from set0 b1 in the fragment already).
-    rhi->setFragmentBuffer(19, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+    rhi->setFragmentBuffer(19, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
 
     glm::vec2 screenSize(static_cast<float>(width), static_cast<float>(height));
     rhi->setFragmentBytes(&screenSize, sizeof(glm::vec2), 4);
@@ -2012,16 +2060,7 @@ void Renderer::mainRenderPass() {
                              bindlessMaterialTable.isValid() && mergedVertexBuffer.isValid() &&
                              totalInstanceCount > 0;
 
-    // Meshlet path (task/mesh shaders): per-cluster cull + LOD selection on the
-    // GPU, one drawMeshTasks per instance. Fragment shades textured albedo from
-    // the shared bindless material table (Step 1 of PBR parity — normal/metallic/
-    // roughness + analytic lights + IBL are the follow-up); the "Debug color" UI
-    // toggle switches to per-meshlet hashColor. Falls back to the paths below if
-    // the pipeline or any meshlet buffer is missing.
-    const bool useMeshlet = gpuDrivenMeshlet() && meshletPipeline.isValid() &&
-                            meshletBuffer.isValid() && meshletBoundsBuffer.isValid() &&
-                            meshletVertexBuffer.isValid() && meshletTriangleBuffer.isValid() &&
-                            mergedVertexBuffer.isValid() && totalInstanceCount > 0;
+    const bool useMeshlet = meshletPathActive();
 
     // Count the geometry submissions issued below so the debug panel can show
     // which path actually ran (see FrameStats::mainDrawCalls / mainPath).
@@ -2029,21 +2068,10 @@ void Renderer::mainRenderPass() {
     lastFrameStats.mainPath = useMeshlet ? "Meshlet" : useBindless ? "BindlessMDI" : useMDI ? "MDI"
                             : useGpuDriven ? "Indirect" : "CPU";
     if (useMeshlet) {
-        // Fragment shade mode for the whole meshlet block (fragment buffer 0 /
-        // Vulkan push-constant offset 64):
-        //   1 = per-meshlet debug hashColor (probes/synthetic/draw-all/UI toggle),
-        //   2 = textured albedo from the shared bindless material table,
-        //   0 = lambertian fallback (no material bind — bindless caps absent).
-        // Probes/synthetic/draw-all force hashColor so their hardcoded colors
-        // always show. Set once — it persists on the encoder across the binds
-        // below. The material table (buffer 13) is bound just after the pipeline.
-        const bool forceMeshletDebugColor =
-            meshletDrawAll || meshletSyntheticTri || meshletProbeData || meshletProbeVertex ||
-            meshletProbeXform || meshletProbeEmit || meshletProbeTopo;
-        Uint32 meshletShadeMode = (meshletDebugColor || forceMeshletDebugColor) ? 1u
-                                : bindlessMaterialTable.isValid()               ? 2u
-                                : 0u;
-        rhi->setFragmentBytes(&meshletShadeMode, sizeof(meshletShadeMode), 0);
+        // Probes/draw-all force the per-meshlet color so what they emit always shows.
+        const bool meshletProbe = meshletSyntheticTri || meshletProbeData || meshletProbeVertex ||
+                                  meshletProbeXform || meshletProbeEmit || meshletProbeTopo;
+        const bool debugColor = meshletDebugColor || meshletDrawAll || meshletProbe;
         // Lowest-level probe first (Metal): mesh-ONLY pipeline, zero inputs,
         // green triangle on the left. See meshletSyntheticPipeline.
         if (meshletSyntheticTri && meshletSyntheticPipeline.isValid()) {
@@ -2051,22 +2079,17 @@ void Renderer::mainRenderPass() {
             rhi->drawMeshTasks(1, 1, 1);
             mainDrawCalls++;
         }
-        // Debug probes also drop the depth test + face culling (NoDepth twin).
-        const bool noDepth = (meshletDrawAll || meshletSyntheticTri || meshletProbeData ||
-                              meshletProbeVertex || meshletProbeXform || meshletProbeEmit ||
-                              meshletProbeTopo) &&
-                             meshletPipelineNoDepth.isValid();
-        rhi->bindPipeline(noDepth ? meshletPipelineNoDepth : meshletPipeline);
-        // Shared bindless material table at fragment buffer(13) — the meshlet
-        // fragment samples albedo by materialID in shadeMode 2 (same table the
-        // Bindless-MDI PBR fragment uses). Bound whenever valid; modes 0/1 don't
-        // dereference it. Metal only: the Vulkan meshlet fragment has no such
-        // table (and the path is inactive on MoltenVK anyway).
-        if (backend == GraphicsBackend::Metal && bindlessMaterialTable.isValid()) {
-            rhi->bindTextureArgumentTable(bindlessMaterialTable);
-        }
+        // Vulkan shades with RHIMainBindless.frag: the fragment state bound for
+        // mainPipeline above carries over, only the material table is added. Metal
+        // has one fragment whose shadeMode picks the color:
+        //   1 = per-meshlet debug color, 2 = PBR from the material table,
+        //   0 = lambertian fallback (no bindless support).
+        const MeshletPipelines& pipelines =
+            (backend == GraphicsBackend::Vulkan && debugColor) ? meshletDebugPipelines : meshletPipelines;
+        rhi->bindPipeline(pipelines[0]);
+        if (bindlessMaterialTable.isValid()) rhi->bindTextureArgumentTable(bindlessMaterialTable);
         // Full-PBR fragment inputs for shadeMode 2 (see 3d_meshlet.metal
-        // fragmentMain). Bound unconditionally on Metal so mode 2 always has
+        // fragmentMain). Bound unconditionally so mode 2 always has
         // valid handles; mode 0/1 return before dereferencing them. The light
         // buffers hold the same C++ types the main PBR fragment binds
         // (DirectionalLightData≡DirLight, PointLightData≡PointLight, ...), so
@@ -2075,10 +2098,12 @@ void Renderer::mainRenderPass() {
         // PSSM + cascade blend + RT↔PSSM cross-fade, SSCS, stochastic point/rect/
         // spot shadows, screen-space AO on ambient, GIBS GI, the RT reflection/
         // refraction composite, and triplanar/prototype UVs (mesh stage carries
-        // scaledLocalPos + localNormal). Vulkan meshlet uses MeshletDebug.frag.
+        // scaledLocalPos + localNormal).
         if (backend == GraphicsBackend::Metal) {
+            const Uint32 shadeMode = debugColor ? 1u : bindlessMaterialTable.isValid() ? 2u : 0u;
+            rhi->setFragmentBytes(&shadeMode, sizeof(shadeMode), 0);
             rhi->setFragmentBuffer(1, cameraUniformBuffer, 0, sizeof(CameraRenderData));
-            rhi->setFragmentBuffer(2, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+            rhi->setFragmentBuffer(2, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
             rhi->setFragmentBuffer(3, directionalLightBuffer, 0, sizeof(DirectionalLightData) * maxDirectionalLights);
             rhi->setFragmentBuffer(4, pointLightBuffer, 0, sizeof(PointLightData) * maxPointLights);
             rhi->setFragmentBuffer(5, spotLightBuffer, 0, sizeof(Vapor::SpotLight) * maxSpotLights);
@@ -2145,31 +2170,14 @@ void Renderer::mainRenderPass() {
             };
             rhi->setFragmentBytes(&sf, sizeof(sf), 11);
         }
-        // Bindings mirror Meshlet.task/.mesh and 3d_meshlet.metal.
-        rhi->setVertexBuffer(0, cameraUniformBuffer, 0, sizeof(CameraRenderData));
-        rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * totalInstanceCount);
-        rhi->setVertexBuffer(3, meshletBuffer, 0, 0);
-        rhi->setVertexBuffer(4, meshletVertexBuffer, 0, 0);
-        rhi->setVertexBuffer(5, meshletTriangleBuffer, 0, 0);
-        rhi->setVertexBuffer(6, meshletBoundsBuffer, 0, 0);
-        rhi->setVertexBuffer(7, mergedVertexBuffer, 0, 0);
         // Hi-Z occlusion for the meshlet object-stage cull (main pass): the same
         // pyramid + OccParams the instance cull uses. The pre-pass (built before
         // HiZBuild) produced the depth, so the pyramid is complete; the object
         // shader culls meshlets whose bounds are fully behind it. Enabled follows
         // the "Hi-Z occlusion" toggle — this is what makes it affect Meshlet mode.
-        // Metal only (object-stage textures; Vulkan meshlet is inactive).
-        if (backend == GraphicsBackend::Metal) {
-            struct MeshletOccParams { Uint32 enabled, mipCount; float hizW, hizH; } occ;
-            occ.enabled = (gpuOcclusionCulling && hizTexture.isValid()) ? 1u : 0u;
-            occ.mipCount = hizMipCount;
-            occ.hizW = float(hizWidth);
-            occ.hizH = float(hizHeight);
-            rhi->setVertexBytes(&occ, sizeof(occ), 10);  // -> object + mesh stage buffer(10)
-            if (hizTexture.isValid()) rhi->setObjectTexture(0, hizTexture, hizSampler);
-        }
+        // Metal only (object-stage textures); Vulkan tests whole instances.
+        bindMeshletOcclusion(gpuOcclusionCulling);
 
-        struct MeshletParams { Uint32 instanceID; Uint32 meshletOffset; Uint32 meshletCount; float errorThreshold; };
         // Negative-threshold debug sentinels (all skip cull in the task stage):
         //   <= -6.5  topology probe    (read + validate meshletTriangles buffer 5)
         //   <= -5.5  emission probe    (real vertex loop, hardcoded topology)
@@ -2185,20 +2193,13 @@ void Renderer::mainRenderPass() {
             : meshletProbeData ? -3.0f
             : meshletSyntheticTri ? -2.0f
             : meshletDrawAll ? -1.0f
-            : meshletLodPixelError / std::max(1.0f, float(rhi->getSwapchainHeight()));
-        for (Uint32 i = 0; i < frameDrawables.size(); ++i) {
-            auto it = drawableToInstanceID.find(i);
-            if (it == drawableToInstanceID.end()) continue;
-            const RenderMesh& mesh = meshes[frameDrawables[i].mesh];
-            if (mesh.meshletCount == 0) continue;  // mesh without baked meshlets
-            // LOD off for this mesh -> threshold 0 selects only the finest
-            // clusters (full detail). Debug thresholds (negative) are left as-is.
-            float th = (threshold >= 0.0f && !mesh.meshletLodEnabled) ? 0.0f : threshold;
-            MeshletParams params{ it->second, mesh.meshletOffset, mesh.meshletCount, th };
-            rhi->setVertexBytes(&params, sizeof(params), 8);
-            rhi->drawMeshTasks((mesh.meshletCount + 31) / 32, 1, 1);
-            mainDrawCalls++;
-        }
+            : meshletLodThreshold();
+        // Draw-all and the probes also drop the depth test + face culling.
+        const bool noDepth = (meshletDrawAll || meshletProbe) && meshletPipelineNoDepth.isValid();
+        drawMeshlets(kListMain, kViewCamera,
+                     noDepth ? MeshletPipelines{ meshletPipelineNoDepth, meshletPipelineNoDepth } : pipelines,
+                     threshold);
+        mainDrawCalls += 2;
     } else if (useBindless) {
         // Binding state set for mainPipeline above (camera/instances/lights/
         // system textures) carries over. Only the pipeline (bindless fragment),
@@ -2327,13 +2328,7 @@ void Renderer::mainRenderPass() {
             const RenderMesh& mesh = meshes[drawable.mesh];
 
             // Get the correct instance ID for this drawable
-            auto it = drawableToInstanceID.find(drawableIdx);
-            if (it == drawableToInstanceID.end()) {
-                fmt::print("Warning: drawable {} not found in instance ID map\n", drawableIdx);
-                ++di;
-                continue;
-            }
-            Uint32 correctInstanceID = it->second;
+            const Uint32 correctInstanceID = drawableToInstanceID[drawableIdx];
 
             // Extend the run while the mesh matches and instance slots stay
             // consecutive (indexed draws only — the non-indexed fallback is rare
@@ -2343,9 +2338,7 @@ void Renderer::mainRenderPass() {
                 while (di + runLen < drawableIndices.size()) {
                     const Uint32 nextIdx = drawableIndices[di + runLen];
                     if (frameDrawables[nextIdx].mesh != drawable.mesh) break;
-                    auto nit = drawableToInstanceID.find(nextIdx);
-                    if (nit == drawableToInstanceID.end() ||
-                        nit->second != correctInstanceID + runLen) break;
+                    if (drawableToInstanceID[nextIdx] != correctInstanceID + runLen) break;
                     ++runLen;
                 }
             }
@@ -2427,7 +2420,7 @@ void Renderer::iblCapturePass() {
         return;
     }
     // Need an environment source: HDRI (equirect->cubemap) or the procedural sky
-    // capture. Vulkan only ships the HDRI source, so it no-ops without an HDRI.
+    // capture.
     const bool haveHDRISource = (iblSource == IBLSource::HDRI) && equirectHDRITexture.isValid() &&
                                 equirectToCubemapPipeline.isValid();
     if (!haveHDRISource && !skyCapturePipeline.isValid()) return;
@@ -2590,65 +2583,22 @@ void Renderer::prePass() {
 
     // Meshlet Option A: GPU-driven depth+normal pre-pass via the SAME task+mesh
     // shaders the main meshlet pass uses, so the pre-pass depth matches exactly
-    // what the main pass draws (its task-stage per-cluster cull decides
-    // visibility — there's no CPU-culled visibleDrawables to loop). One
-    // drawMeshTasks per instance, real LOD threshold (no debug probes here).
-    const bool meshletPrePass = gpuDrivenMeshlet() && gpuDrivenPrePass &&
-        meshletPrePassPipeline.isValid() &&
-        meshletBuffer.isValid() && meshletBoundsBuffer.isValid() &&
-        meshletVertexBuffer.isValid() && meshletTriangleBuffer.isValid() &&
-        mergedVertexBuffer.isValid() && totalInstanceCount > 0;
-    if (meshletPrePass) {
-        rhi->bindPipeline(meshletPrePassPipeline);
-        // Alpha-cutout inputs so the pre-pass discards a leaf's transparent holes
-        // (glTF MASK) instead of writing depth over them — without this the holes
-        // occlude the background and render as clear color. Mirrors the forward
-        // pre-pass. Metal only (Vulkan meshlet uses MeshletPrePass.frag).
-        if (backend == GraphicsBackend::Metal) {
-            Uint32 alphaMask = bindlessMaterialTable.isValid() ? 1u : 0u;
-            rhi->setFragmentBytes(&alphaMask, sizeof(alphaMask), 0);
-            if (bindlessMaterialTable.isValid()) {
-                rhi->setFragmentBuffer(2, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
-                rhi->bindTextureArgumentTable(bindlessMaterialTable);
-            }
-        }
-        rhi->setVertexBuffer(0, cameraUniformBuffer, 0, sizeof(CameraRenderData));
-        rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * totalInstanceCount);
-        rhi->setVertexBuffer(3, meshletBuffer, 0, 0);
-        rhi->setVertexBuffer(4, meshletVertexBuffer, 0, 0);
-        rhi->setVertexBuffer(5, meshletTriangleBuffer, 0, 0);
-        rhi->setVertexBuffer(6, meshletBoundsBuffer, 0, 0);
-        rhi->setVertexBuffer(7, mergedVertexBuffer, 0, 0);
+    // what the main pass draws. Real LOD threshold (no debug probes here).
+    if (meshletPathActive() && gpuDrivenPrePass) {
+        rhi->bindPipeline(meshletPrePassPipelines[0]);
+        bindMeshletCutout();
         // Occlusion OFF in the pre-pass: it must render EVERY frustum-visible
         // meshlet so the Hi-Z it feeds is complete (occlusion-culling here would
-        // punch holes in the pyramid). objectMain reads occ at buffer(10), so it
-        // must be bound; bind the pyramid too to avoid an unbound-texture arg.
-        if (backend == GraphicsBackend::Metal) {
-            struct MeshletOccParams { Uint32 enabled, mipCount; float hizW, hizH; } occ{ 0u, 0u, 0.0f, 0.0f };
-            rhi->setVertexBytes(&occ, sizeof(occ), 10);
-            if (hizTexture.isValid()) rhi->setObjectTexture(0, hizTexture, hizSampler);
-        }
-        const float threshold = meshletLodPixelError / std::max(1.0f, float(rhi->getSwapchainHeight()));
-        struct MeshletParams { Uint32 instanceID; Uint32 meshletOffset; Uint32 meshletCount; float errorThreshold; };
-        for (Uint32 i = 0; i < frameDrawables.size(); ++i) {
-            auto it = drawableToInstanceID.find(i);
-            if (it == drawableToInstanceID.end()) continue;
-            const RenderMesh& mesh = meshes[frameDrawables[i].mesh];
-            if (mesh.meshletCount == 0) continue;  // mesh without baked meshlets
-            // Match the main pass's LOD choice so the depth lines up (threshold 0
-            // = finest clusters when this mesh has LOD disabled).
-            float th = mesh.meshletLodEnabled ? threshold : 0.0f;
-            MeshletParams params{ it->second, mesh.meshletOffset, mesh.meshletCount, th };
-            rhi->setVertexBytes(&params, sizeof(params), 8);
-            rhi->drawMeshTasks((mesh.meshletCount + 31) / 32, 1, 1);
-        }
+        // punch holes in the pyramid).
+        bindMeshletOcclusion(false);
+        drawMeshlets(kListPrePass, kViewCamera, meshletPrePassPipelines, meshletLodThreshold());
         rhi->endRenderPass();
         return;
     }
 
     rhi->bindPipeline(prePassPipeline);
     rhi->setVertexBuffer(0, cameraUniformBuffer, 0, sizeof(CameraRenderData));
-    rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+    rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
     // Full instance range: in MDI mode the material-sorted instance IDs of the
     // CPU-visible drawables can land anywhere in [0, totalInstanceCount).
     rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * std::max<Uint32>(1, totalInstanceCount));
@@ -2703,17 +2653,14 @@ void Renderer::prePass() {
         const Uint32 drawableIdx = visibleDrawables[vi];
         const Drawable& drawable = frameDrawables[drawableIdx];
         const RenderMesh& mesh = meshes[drawable.mesh];
-        auto it = drawableToInstanceID.find(drawableIdx);
-        if (it == drawableToInstanceID.end()) { ++vi; continue; }
-        Uint32 iid = it->second;
+        const Uint32 iid = drawableToInstanceID[drawableIdx];
         Uint32 runLen = 1;
         if (preBatchRuns && mesh.indexBuffer.isValid()) {
             while (vi + runLen < visibleDrawables.size()) {
                 const Uint32 nextIdx = visibleDrawables[vi + runLen];
                 if (frameDrawables[nextIdx].mesh != drawable.mesh ||
                     frameDrawables[nextIdx].material != drawable.material) break;
-                auto nit = drawableToInstanceID.find(nextIdx);
-                if (nit == drawableToInstanceID.end() || nit->second != iid + runLen) break;
+                if (drawableToInstanceID[nextIdx] != iid + runLen) break;
                 ++runLen;
             }
         }
@@ -2743,11 +2690,10 @@ void Renderer::buildAccelerationStructures() {
     for (Uint32 drawableIdx = 0; drawableIdx < frameDrawables.size(); drawableIdx++) {
         const Drawable& drawable = frameDrawables[drawableIdx];
         if (drawable.mesh >= meshBLAS.size() || !meshBLAS[drawable.mesh].isValid()) continue;
-        auto it = drawableToInstanceID.find(drawableIdx);
         AccelStructInstance inst;
         inst.blas = meshBLAS[drawable.mesh];
         inst.transform = drawable.transform;
-        inst.instanceID = it != drawableToInstanceID.end() ? it->second : 0;
+        inst.instanceID = drawableToInstanceID[drawableIdx];
         inst.mask = 0xFF;
         tlasInstances.push_back(inst);
     }
@@ -2870,8 +2816,115 @@ void Renderer::hizBuildPass() {
     }
 }
 
-// Main-pass cull: frustum + optional Hi-Z occlusion -> gpuCullArgsBuffer.
+bool Renderer::setMeshletRendering(bool enabled, bool occlusion) {
+    if (enabled && !meshletPipelinesReady()) return false;
+    gpuDrivenMode = enabled ? GpuDrivenMode::Meshlet : GpuDrivenMode::Off;
+    gpuOcclusionCulling = enabled && occlusion;
+    return true;
+}
+
+float Renderer::meshletLodThreshold() const {
+    return meshletLodPixelError / std::max(1.0f, float(rhi->getSwapchainHeight()));
+}
+
+void Renderer::updateMeshletView(MeshletViewIndex view, const glm::mat4& viewProj) {
+    if (!meshletViewBuffer.isValid()) {
+        BufferDesc views;
+        views.size = sizeof(Vapor::MeshletView) * kMeshletViewCount;
+        views.usage = BufferUsage::Storage;
+        views.memoryUsage = MemoryUsage::CPUtoGPU;
+        createFrameSlottedBuffer(meshletViewBuffer, views);
+    }
+    Vapor::MeshletView data;
+    data.viewProj = viewProj;
+    const Frustum frustum = extractFrustum(viewProj);
+    for (int i = 0; i < 6; ++i) data.frustumPlanes[i] = frustum.planes[i];
+    rhi->updateBuffer(meshletViewBuffer, &data, view * sizeof(data), sizeof(data));
+}
+
+// Fill one pass's task list. Call inside a compute pass; lists are independent,
+// so several culls can share one pass and one barrier.
+void Renderer::cullMeshlets(MeshletList list, MeshletViewIndex view, bool occlusion) {
+    rhi->bindComputePipeline(meshletCullPipeline);
+    rhi->setComputeBuffer(0, meshletViewBuffer, 0, sizeof(Vapor::MeshletView) * kMeshletViewCount);
+    rhi->setComputeBuffer(1, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * totalInstanceCount);
+    rhi->setComputeBuffer(2, meshletTaskBuffer, list * meshletListStride, meshletListStride);
+    struct OccParams { Uint32 enabled; Uint32 mipCount; float hizW; float hizH; };
+    const OccParams occ{ occlusion && hizTexture.isValid() ? 1u : 0u, hizMipCount, float(hizWidth), float(hizHeight) };
+    struct CullParams { Uint32 viewIndex; Uint32 instanceCount; Uint32 doubleSidedBase; Uint32 _pad; };
+    const CullParams params{ view, totalInstanceCount, meshletDoubleSidedBase, 0u };
+    // Same per-backend binding split as runGpuCull.
+    if (backend == GraphicsBackend::Metal) {
+        rhi->setComputeBytes(&params, sizeof(params), 3);
+        rhi->setComputeBytes(&occ, sizeof(occ), 4);
+        rhi->setComputeSampledTexture(4, hizTexture, hizSampler);
+    } else {
+        rhi->setComputeBytes(&occ, sizeof(occ), 0);
+        rhi->setComputeBytes(&params, sizeof(params), 1);
+        rhi->setComputeSampledTexture(0, hizTexture, hizSampler);
+    }
+    rhi->dispatch((totalInstanceCount + 63) / 64, 1, 1);
+}
+
+// Draw one pass's task list: an indirect mesh draw for the single-sided half,
+// one for the double-sided half. Bindings mirror Meshlet.task/.mesh and
+// 3d_meshlet.metal; on Metal buffers 8 and 10 carry bytes, so the task records
+// and views sit at 11 and 12 there.
+void Renderer::drawMeshlets(MeshletList list, MeshletViewIndex view, const MeshletPipelines& pipelines,
+                            float threshold) {
+    const bool metal = backend == GraphicsBackend::Metal;
+    const size_t listOffset = list * meshletListStride;
+    struct MeshletParams { Uint32 listIndex; Uint32 listBase; Uint32 viewIndex; float errorThreshold; };
+    for (Uint32 side = 0; side < 2; ++side) {
+        rhi->bindPipeline(pipelines[side]);
+        rhi->setVertexBuffer(0, cameraUniformBuffer, 0, sizeof(CameraRenderData));
+        rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * totalInstanceCount);
+        rhi->setVertexBuffer(3, meshletBuffer);
+        rhi->setVertexBuffer(4, meshletVertexBuffer);
+        rhi->setVertexBuffer(5, meshletTriangleBuffer);
+        rhi->setVertexBuffer(6, meshletBoundsBuffer);
+        rhi->setVertexBuffer(7, mergedVertexBuffer);
+        rhi->setVertexBuffer(metal ? 11 : 8, meshletTaskBuffer, listOffset, meshletListStride);
+        rhi->setVertexBuffer(metal ? 12 : 9, meshletViewBuffer, 0, sizeof(Vapor::MeshletView) * kMeshletViewCount);
+        const MeshletParams params{ side, side == 0 ? 2u : meshletDoubleSidedBase, view, threshold };
+        rhi->setVertexBytes(&params, sizeof(params), 8);
+        rhi->drawMeshTasksIndirect(meshletTaskBuffer, listOffset + side * sizeof(glm::uvec4));
+    }
+}
+
+// Alpha-cutout inputs, so a depth-writing pass discards a leaf's transparent
+// holes (glTF MASK) instead of filling them.
+void Renderer::bindMeshletCutout() {
+    if (bindlessMaterialTable.isValid()) rhi->bindTextureArgumentTable(bindlessMaterialTable);
+    if (backend == GraphicsBackend::Metal) {
+        const Uint32 alphaMask = bindlessMaterialTable.isValid() ? 1u : 0u;
+        rhi->setFragmentBytes(&alphaMask, sizeof(alphaMask), 0);
+        rhi->setFragmentBuffer(2, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
+    } else {
+        rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
+    }
+}
+
+// objectMain declares the occlusion params and the pyramid, so both are bound
+// even where the test is off.
+void Renderer::bindMeshletOcclusion(bool enabled) {
+    if (backend != GraphicsBackend::Metal) return;
+    struct MeshletOccParams { Uint32 enabled, mipCount; float hizW, hizH; };
+    const MeshletOccParams occ{ enabled && hizTexture.isValid() ? 1u : 0u, hizMipCount, float(hizWidth), float(hizHeight) };
+    rhi->setVertexBytes(&occ, sizeof(occ), 10);  // -> object + mesh stage buffer(10)
+    if (hizTexture.isValid()) rhi->setObjectTexture(0, hizTexture, hizSampler);
+}
+
+// Main-pass cull: frustum + optional Hi-Z occlusion -> gpuCullArgsBuffer, or the
+// main meshlet task list.
 void Renderer::gpuCullPass() {
+    if (meshletPathActive()) {
+        rhi->beginComputePass("GpuCull");
+        cullMeshlets(kListMain, kViewCamera, gpuOcclusionCulling);
+        rhi->endComputePass();
+        rhi->computeBarrier();  // cull writes the task list -> indirect mesh draw reads it
+        return;
+    }
     if (!gpuDrivenIndirect()) return;
     if (!gpuCullPipeline.isValid() || !gpuCullArgsBuffer.isValid()) return;
     if (totalInstanceCount == 0) return;
@@ -2883,7 +2936,7 @@ void Renderer::gpuCullPass() {
     const bool icbMode = gpuDrivenBindless() && capabilities.indirectCommandBuffers &&
                          gpuCullICBPipeline.isValid() && mergedIndexBuffer.isValid();
     if (icbMode && !sceneICB.isValid()) {
-        sceneICB = rhi->createIndirectCommandBuffer(MAX_INSTANCES);
+        sceneICB = rhi->createIndirectCommandBuffer(instanceCapacity);
     }
 
     const Uint32 n = totalInstanceCount;
@@ -2915,6 +2968,13 @@ void Renderer::gpuCullPass() {
 // pre-pass), so the depth pass can draw indirect instead of from the CPU-culled
 // visibleDrawables. Only meaningful when the pre-pass runs GPU-driven.
 void Renderer::prePassCullPass() {
+    if (meshletPathActive() && gpuDrivenPrePass) {
+        rhi->beginComputePass("GpuCull");
+        cullMeshlets(kListPrePass, kViewCamera, /*occlusion=*/false);
+        rhi->endComputePass();
+        rhi->computeBarrier();
+        return;
+    }
     if (!gpuDrivenIndirect() || !gpuDrivenPrePass) return;
     if (!m_mdiInstanceLayout || !prepassCullArgsBuffer.isValid()) return;
     if (!gpuCullPipeline.isValid() || totalInstanceCount == 0) return;
@@ -3021,13 +3081,6 @@ void Renderer::ensureMeshletBuffers() {
     makeStorage(meshletBoundsBuffer, m_globalMeshletBounds.data(),
                 m_globalMeshletBounds.size() * sizeof(Vapor::MeshletBounds));
 
-    // Per-mesh range table indexed by mesh id (all instances of a mesh share it).
-    std::vector<glm::uvec2> ranges;
-    ranges.reserve(meshes.size());
-    for (const RenderMesh& m : meshes)
-        ranges.push_back(glm::uvec2(m.meshletOffset, m.meshletCount));
-    makeStorage(meshMeshletRangeBuffer, ranges.data(), ranges.size() * sizeof(glm::uvec2));
-
     m_meshletsDirty = false;
     // These are large one-time uploads recorded into the upload command stream.
     // Force them to complete now: otherwise an oversize staging buffer (retired
@@ -3051,7 +3104,7 @@ void Renderer::ensureBindlessMaterialTable() {
 
     if (!bindlessMaterialTable.isValid()) {
         bindlessMaterialTable = rhi->createTextureArgumentTable(
-            fragmentShaderBindless, /*bufferIndex=*/13, MAX_INSTANCES, /*texturesPerEntry=*/6);
+            fragmentShaderBindless, /*bufferIndex=*/13, MAX_MATERIALS, /*texturesPerEntry=*/6);
         if (!bindlessMaterialTable.isValid()) return;
     }
 
@@ -3059,7 +3112,7 @@ void Renderer::ensureBindlessMaterialTable() {
         if (id < textures.size() && textures[id].handle.isValid()) return textures[id].handle;
         return textures[fallback].handle;
     };
-    const Uint32 n = std::min<Uint32>(static_cast<Uint32>(materials.size()), MAX_INSTANCES);
+    const Uint32 n = std::min<Uint32>(static_cast<Uint32>(materials.size()), MAX_MATERIALS);
     for (Uint32 i = 0; i < n; ++i) {
         const RenderMaterial& m = materials[i];
         rhi->writeTextureArgumentTable(bindlessMaterialTable, i, 0, texOrDefault(m.albedoTexture,    defaultWhiteTexture));
@@ -3204,8 +3257,8 @@ void Renderer::raytraceReflectionPass() {
     rhi->setComputeBytes(&rp, sizeof(rp), 6);
     // Standalone hit shading inputs: user_instance_id -> InstanceData ->
     // materialID -> base color; dirLights[0] for the sun occlusion ray.
-    rhi->setComputeBuffer(7, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * MAX_INSTANCES);
-    rhi->setComputeBuffer(8, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+    rhi->setComputeBuffer(7, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * instanceCapacity);
+    rhi->setComputeBuffer(8, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
     rhi->setComputeBuffer(9, directionalLightBuffer, 0, sizeof(DirectionalLightData) * maxDirectionalLights);
     // Albedo-at-hit inputs (hasBindlessGeo): merged vertex/index buffers +
     // per-material texture argument table. Indexed by rtVertexOffset/rtIndexOffset
@@ -3275,8 +3328,8 @@ void Renderer::raytraceRefractionPass() {
     rhi->setComputeBytes(&rp, sizeof(rp), 6);
     // Standalone hit shading inputs: user_instance_id -> InstanceData ->
     // materialID -> base color; dirLights[0] for the sun occlusion ray.
-    rhi->setComputeBuffer(7, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * MAX_INSTANCES);
-    rhi->setComputeBuffer(8, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+    rhi->setComputeBuffer(7, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * instanceCapacity);
+    rhi->setComputeBuffer(8, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
     rhi->setComputeBuffer(9, directionalLightBuffer, 0, sizeof(DirectionalLightData) * maxDirectionalLights);
     if (rtGeo) {
         rhi->setComputeBuffer(10, mergedVertexBuffer);
@@ -4129,6 +4182,35 @@ void Renderer::shadowPass() {
     // Upload all cascade matrices once; the shadow VS indexes by cascadeIndex.
     rhi->updateBuffer(pssmDataBuffer, &gpuData, 0, sizeof(gpuData));
 
+    if (meshletPathActive()) {
+        const bool nearMap = rtEnd > nearClip && nearShadowMap.isValid();
+        const Uint32 mapCount = nearMap ? 4 : 3;  // cascades 0-2, then the near map
+        rhi->beginComputePass("ShadowCull");
+        for (Uint32 i = 0; i < mapCount; ++i) {
+            const auto view = MeshletViewIndex(kViewShadow0 + i);
+            updateMeshletView(view, i < 3 ? gpuData.lightSpaceMatrices[i] : gpuData.nearLightMatrix);
+            cullMeshlets(MeshletList(kListShadow0 + i), view, /*occlusion=*/false);
+        }
+        rhi->endComputePass();
+        rhi->computeBarrier();
+        for (Uint32 i = 0; i < mapCount; ++i) {
+            RenderPassDesc rp;
+            rp.name = i < 3 ? "ShadowCascade" : "NearShadow";
+            rp.depthAttachment = i < 3 ? pssmShadowArrayTexture : nearShadowMap;
+            if (i < 3) rp.depthArrayLayer = i;
+            rp.loadDepth = false;
+            rp.clearDepth = 1.0f;
+            rhi->beginRenderPass(rp);
+            rhi->bindPipeline(meshletShadowPipelines[0]);
+            bindMeshletCutout();
+            bindMeshletOcclusion(false);
+            drawMeshlets(MeshletList(kListShadow0 + i), MeshletViewIndex(kViewShadow0 + i),
+                         meshletShadowPipelines, meshletLodThreshold());
+            rhi->endRenderPass();
+        }
+        return;
+    }
+
     // Render scene depth into each cascade layer (depth only).
     for (Uint32 ci = 0; ci < 3; ci++) {
         RenderPassDesc rp;
@@ -4144,12 +4226,12 @@ void Renderer::shadowPass() {
             // (no cascadeIndex — one matrix per pass), materials at buffer(1)
             // for the alpha-test UV path, instances at buffer(2).
             rhi->setVertexBytes(&gpuData.lightSpaceMatrices[ci], sizeof(glm::mat4), 0);
-            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         } else {
             rhi->setVertexBuffer(0, pssmDataBuffer, 0, sizeof(PSSMRenderData));
             rhi->setVertexBytes(&ci, sizeof(Uint32), 5);  // cascadeIndex -> push offset 16
             // Materials at set0 b1 for the fragment alpha-cutout (ShadowDepth.frag).
-            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         }
         rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * std::max<Uint32>(1, totalInstanceCount));
         // MDI layout: Metal's shadow shader pulls instances[iid].vertexOffset +
@@ -4171,9 +4253,7 @@ void Renderer::shadowPass() {
             const Drawable& drawable = frameDrawables[drawableIdx];
             if (!drawable.castShadow) continue;
             const RenderMesh& mesh = meshes[drawable.mesh];
-            auto it = drawableToInstanceID.find(drawableIdx);
-            if (it == drawableToInstanceID.end()) continue;
-            Uint32 iid = it->second;
+            const Uint32 iid = drawableToInstanceID[drawableIdx];
             // Alpha-cutout casters (MASK) bind their albedo for the fragment
             // discard — Metal via 3d_pssm_shadow_depth, Vulkan via
             // ShadowDepth.frag. Opaque casters need no texture (pure depth).
@@ -4206,12 +4286,12 @@ void Renderer::shadowPass() {
         rhi->bindPipeline(shadowPipeline);
         if (backend == GraphicsBackend::Metal) {
             rhi->setVertexBytes(&gpuData.nearLightMatrix, sizeof(glm::mat4), 0);
-            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         } else {
             Uint32 nearIdx = 3u;
             rhi->setVertexBuffer(0, pssmDataBuffer, 0, sizeof(PSSMRenderData));
             rhi->setVertexBytes(&nearIdx, sizeof(Uint32), 5);  // cascadeIndex -> push offset 16
-            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+            rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         }
         rhi->setVertexBuffer(2, instanceDataBuffer, 0, sizeof(Vapor::InstanceData) * std::max<Uint32>(1, totalInstanceCount));
         // Same merged-VB requirement as the cascade loop above (MDI layout).
@@ -4224,9 +4304,7 @@ void Renderer::shadowPass() {
             const Drawable& drawable = frameDrawables[drawableIdx];
             if (!drawable.castShadow) continue;
             const RenderMesh& mesh = meshes[drawable.mesh];
-            auto it = drawableToInstanceID.find(drawableIdx);
-            if (it == drawableToInstanceID.end()) continue;
-            Uint32 iid = it->second;
+            const Uint32 iid = drawableToInstanceID[drawableIdx];
             if (drawable.material < materials.size() &&
                 materials[drawable.material].alphaMode == AlphaMode::MASK) {
                 bindMaterialAlbedo(drawable.material);  // albedo for the alpha-cutout
@@ -6519,6 +6597,48 @@ void Renderer::createRenderTargets() {
     fmt::print("createRenderTargets: Created render targets ({}x{})\n", width, height);
 }
 
+// Render states of the meshlet path, shared by both backends. Every pass has a
+// single-sided and a double-sided (no culling) pipeline.
+void Renderer::createMeshletPipelines() {
+    auto make = [&](ShaderHandle fragment, CullMode singleSided, bool depthWrite, CompareOp compare,
+                    std::vector<PixelFormat> colors) {
+        MeshPipelineDesc d;
+        d.taskShader = meshletTaskShader;
+        d.meshShader = meshletMeshShader;
+        d.fragmentShader = fragment;
+        d.taskThreadgroupSize = 32;
+        // One mesh thread per vertex/triangle: size to MAX(maxVerts 64, maxTris
+        // 128). A Metal mesh threadgroup smaller than the primitive count emits
+        // no valid output (see 3d_meshlet.metal meshMain).
+        d.meshThreadgroupSize = 128;
+        d.depthWrite = depthWrite;
+        d.depthCompareOp = compare;
+        d.colorAttachmentFormats = std::move(colors);
+        MeshletPipelines pipelines;
+        d.cullMode = singleSided;
+        pipelines[0] = rhi->createMeshPipeline(d);
+        d.cullMode = CullMode::None;
+        pipelines[1] = rhi->createMeshPipeline(d);
+        return pipelines;
+    };
+    const std::vector<PixelFormat> hdr = { PixelFormat::RGBA16_FLOAT };
+    // The pre-pass owns depth; the main pass only tests against it
+    // (RHIMain.frag's early fragment tests rely on that).
+    meshletPipelines = make(meshletFragShader, CullMode::Back, false, CompareOp::LessOrEqual, hdr);
+    meshletPrePassPipelines = make(meshletPrePassFragShader, CullMode::Back, true, CompareOp::Less,
+                                   { PixelFormat::RGBA16_FLOAT, PixelFormat::RGBA8_UNORM });
+    // Front faces culled, like shadowPipeline.
+    meshletShadowPipelines = make(meshletShadowFragShader, CullMode::Front, true, CompareOp::Less, {});
+
+    const ShaderHandle debugFragment = meshletDebugFragShader.isValid() ? meshletDebugFragShader : meshletFragShader;
+    if (meshletDebugFragShader.isValid()) {
+        meshletDebugPipelines = make(meshletDebugFragShader, CullMode::Back, false, CompareOp::LessOrEqual, hdr);
+    }
+    // Used by "draw all meshlets" and the probes to rule out depth rejection and
+    // winding along with the cull.
+    meshletPipelineNoDepth = make(debugFragment, CullMode::None, false, CompareOp::Always, hdr)[1];
+}
+
 void Renderer::createRenderPipeline() {
     std::string vertShaderCode;
     std::string fragShaderCode;
@@ -6555,7 +6675,8 @@ void Renderer::createRenderPipeline() {
         {0, PixelFormat::RGB32_FLOAT, offsetof(Vapor::VertexData, position)},  // Position (vec3)
         {1, PixelFormat::RG32_FLOAT, offsetof(Vapor::VertexData, uv)},          // UV (vec2)
         {2, PixelFormat::RGB32_FLOAT, offsetof(Vapor::VertexData, normal)},     // Normal (vec3)
-        {3, PixelFormat::RGBA32_FLOAT, offsetof(Vapor::VertexData, tangent)}    // Tangent (vec4)
+        {3, PixelFormat::RGBA32_FLOAT, offsetof(Vapor::VertexData, tangent)},   // Tangent (vec4)
+        {4, PixelFormat::RGBA8_UNORM, offsetof(Vapor::VertexData, color)}       // Color (unorm4x8)
     };
 
     // Create pipeline
@@ -6699,64 +6820,23 @@ void Renderer::createRenderPipeline() {
             // Hi-Z reduce: fullscreen max-depth downsample into an R32F mip.
             hizReducePipeline        = makeFullscreenFragPipeline("shaders/HiZReduce.frag.spv",       hizReduceFS,           BlendMode::Opaque, PixelFormat::R32_FLOAT);
 
-            // Meshlet task/mesh pipeline (VK_EXT_mesh_shader). Draws into the
-            // main pass's HDR color + depth; LessOrEqual so it coexists with the
-            // PrePass depth. Skipped entirely without mesh-shader support.
-            if (capabilities.meshShaders) {
-                std::string ts = readFile("shaders/Meshlet.task.spv");
-                std::string ms = readFile("shaders/Meshlet.mesh.spv");
-                std::string fs = readFile("shaders/MeshletDebug.frag.spv");
-                if (!ts.empty() && !ms.empty() && !fs.empty()) {
+            // Meshlet path (VK_EXT_mesh_shader): the bindless twins of the main,
+            // pre-pass and shadow fragments behind one task + mesh shader pair.
+            if (capabilities.meshShaders && capabilities.bindlessTextures) {
+                auto makeShader = [&](ShaderStage stage, const char* spv) -> ShaderHandle {
+                    std::string code = readFile(spv);
+                    if (code.empty()) return {};
                     ShaderDesc d;
-                    d.stage = ShaderStage::Task;     d.code = ts.data(); d.codeSize = ts.size(); d.entryPoint = "main";
-                    meshletTaskShader = rhi->createShader(d);
-                    d.stage = ShaderStage::Mesh;     d.code = ms.data(); d.codeSize = ms.size();
-                    meshletMeshShader = rhi->createShader(d);
-                    d.stage = ShaderStage::Fragment; d.code = fs.data(); d.codeSize = fs.size();
-                    meshletFragShader = rhi->createShader(d);
-                    MeshPipelineDesc mp;
-                    mp.taskShader = meshletTaskShader;
-                    mp.meshShader = meshletMeshShader;
-                    mp.fragmentShader = meshletFragShader;
-                    mp.taskThreadgroupSize = 32;
-                    mp.meshThreadgroupSize = 128;  // one thread per vertex/triangle (see Metal block)
-                    mp.depthTest = true;
-                    mp.depthWrite = true;
-                    mp.depthCompareOp = CompareOp::LessOrEqual;
-                    mp.hasDepthAttachment = true;
-                    mp.colorAttachmentFormats = { PixelFormat::RGBA16_FLOAT };
-                    meshletPipeline = rhi->createMeshPipeline(mp);
-                    // Debug twin without depth test OR face culling: used by the
-                    // "draw all meshlets" / synthetic-triangle probes to rule
-                    // out depth rejection and winding along with the cull.
-                    mp.depthTest = false;
-                    mp.depthWrite = false;
-                    mp.cullMode = CullMode::None;
-                    meshletPipelineNoDepth = rhi->createMeshPipeline(mp);
-
-                    // Meshlet depth+normal pre-pass: same task+mesh shaders, MRT
-                    // fragment into the PrePass targets (normal + albedo + depth),
-                    // Less depth write (first writer). Keeps the meshlet pre-pass
-                    // on the exact geometry the main meshlet pass draws.
-                    std::string pf = readFile("shaders/MeshletPrePass.frag.spv");
-                    if (!pf.empty()) {
-                        ShaderDesc pd; pd.stage = ShaderStage::Fragment;
-                        pd.code = pf.data(); pd.codeSize = pf.size(); pd.entryPoint = "main";
-                        meshletPrePassFragShader = rhi->createShader(pd);
-                        MeshPipelineDesc pp;
-                        pp.taskShader = meshletTaskShader;
-                        pp.meshShader = meshletMeshShader;
-                        pp.fragmentShader = meshletPrePassFragShader;
-                        pp.taskThreadgroupSize = 32;
-                        pp.meshThreadgroupSize = 128;
-                        pp.depthTest = true;
-                        pp.depthWrite = true;
-                        pp.depthCompareOp = CompareOp::Less;
-                        pp.hasDepthAttachment = true;
-                        pp.colorAttachmentFormats = { PixelFormat::RGBA16_FLOAT, PixelFormat::RGBA8_UNORM };
-                        meshletPrePassPipeline = rhi->createMeshPipeline(pp);
-                    }
-                }
+                    d.stage = stage; d.code = code.data(); d.codeSize = code.size(); d.entryPoint = "main";
+                    return rhi->createShader(d);
+                };
+                meshletTaskShader        = makeShader(ShaderStage::Task,     "shaders/Meshlet.task.spv");
+                meshletMeshShader        = makeShader(ShaderStage::Mesh,     "shaders/Meshlet.mesh.spv");
+                meshletFragShader        = makeShader(ShaderStage::Fragment, "shaders/RHIMainBindless.frag.spv");
+                meshletDebugFragShader   = makeShader(ShaderStage::Fragment, "shaders/MeshletDebug.frag.spv");
+                meshletPrePassFragShader = makeShader(ShaderStage::Fragment, "shaders/PrePassBindless.frag.spv");
+                meshletShadowFragShader  = makeShader(ShaderStage::Fragment, "shaders/ShadowDepthBindless.frag.spv");
+                createMeshletPipelines();
             }
 
             // IBL bake pipelines (GLSL twins of the Metal chain). iblCapturePass
@@ -6981,8 +7061,7 @@ void Renderer::createRenderPipeline() {
             // IBL capture pipelines (SPIR-V). The RHI IBL chain was Metal-only;
             // these bring the HDRI environment path to Vulkan. Each is a
             // fullscreen-triangle pass rendering into a cube face / 2D LUT
-            // (RGBA16F, no depth). Sky capture is not ported, so the Vulkan IBL
-            // source is HDRI only.
+            // (RGBA16F, no depth).
             auto makeIblVkPipeline = [&](const char* vertSpv, const char* fragSpv,
                                          ShaderHandle& vsOut, ShaderHandle& fsOut) -> PipelineHandle {
                 std::string vcode = readFile(vertSpv);
@@ -7036,6 +7115,9 @@ void Renderer::createRenderPipeline() {
             };
             // GPU-driven rendering: frustum-cull compute pass.
             gpuCullPipeline = makeCompute("shaders/GpuCull.comp.spv", gpuCullShader);
+            if (capabilities.meshShaders) {
+                meshletCullPipeline = makeCompute("shaders/MeshletCull.comp.spv", meshletCullShader);
+            }
 
             particleForcePipeline     = makeCompute("shaders/ParticleForce.comp.spv", particleForceShader);
             particleIntegratePipeline = makeCompute("shaders/ParticleIntegrate.comp.spv", particleIntegrateShader);
@@ -7143,6 +7225,7 @@ void Renderer::createRenderPipeline() {
                 {1, PixelFormat::RG32_FLOAT,  offsetof(Vapor::VertexData, uv)},
                 {2, PixelFormat::RGB32_FLOAT, offsetof(Vapor::VertexData, normal)},
                 {3, PixelFormat::RGBA32_FLOAT, offsetof(Vapor::VertexData, tangent)},
+                {4, PixelFormat::RGBA8_UNORM, offsetof(Vapor::VertexData, color)},
             };
             pd.topology = PrimitiveTopology::TriangleList;
             pd.blendMode = BlendMode::Opaque;
@@ -7342,9 +7425,17 @@ void Renderer::createRenderPipeline() {
         hizReducePipeline = makeMetalPass("shaders/3d_hiz_reduce.metal", "vertexMain", "fragmentMain",
                                           BlendMode::Opaque, { PixelFormat::R32_FLOAT }, false, CompareOp::Less);
 
-        // Meshlet object/mesh pipeline. Same render-state contract as the Vulkan
-        // twin: HDR color + depth, LessOrEqual against the PrePass depth.
+        // Meshlet path: see createMeshletPipelines for the render states.
         if (capabilities.meshShaders) {
+            std::string cullCode = readFile("shaders/3d_meshlet_cull.metal");
+            if (!cullCode.empty()) {
+                ShaderDesc cs; cs.stage = ShaderStage::Compute; cs.code = cullCode.data();
+                cs.codeSize = cullCode.size(); cs.entryPoint = "computeMain";
+                meshletCullShader = rhi->createShader(cs);
+                ComputePipelineDesc cd; cd.computeShader = meshletCullShader;
+                cd.threadGroupSizeX = 64;
+                meshletCullPipeline = rhi->createComputePipeline(cd);
+            }
             std::string code = readFile("shaders/3d_meshlet.metal");
             if (!code.empty()) {
                 ShaderDesc d;
@@ -7354,27 +7445,11 @@ void Renderer::createRenderPipeline() {
                 meshletMeshShader = rhi->createShader(d);
                 d.stage = ShaderStage::Fragment; d.entryPoint = "fragmentMain";
                 meshletFragShader = rhi->createShader(d);
-                MeshPipelineDesc mp;
-                mp.taskShader = meshletTaskShader;
-                mp.meshShader = meshletMeshShader;
-                mp.fragmentShader = meshletFragShader;
-                mp.taskThreadgroupSize = 32;
-                // One mesh thread per vertex/triangle: size to MAX(maxVerts 64,
-                // maxTris 128). A mesh threadgroup smaller than the primitive
-                // count emits no valid output (see 3d_meshlet.metal meshMain).
-                mp.meshThreadgroupSize = 128;
-                mp.depthTest = true;
-                mp.depthWrite = true;
-                mp.depthCompareOp = CompareOp::LessOrEqual;
-                mp.hasDepthAttachment = true;
-                mp.colorAttachmentFormats = { PixelFormat::RGBA16_FLOAT };
-                meshletPipeline = rhi->createMeshPipeline(mp);
-                // Debug twin without depth test or face culling (see the
-                // Vulkan block).
-                mp.depthTest = false;
-                mp.depthWrite = false;
-                mp.cullMode = CullMode::None;
-                meshletPipelineNoDepth = rhi->createMeshPipeline(mp);
+                d.entryPoint = "fragmentPrePass";
+                meshletPrePassFragShader = rhi->createShader(d);
+                d.entryPoint = "fragmentShadow";
+                meshletShadowFragShader = rhi->createShader(d);
+                createMeshletPipelines();
                 // Mesh-ONLY probe (no object stage/payload/buffers): drawn
                 // alongside the synthetic triangle to split "object->mesh
                 // amplification broken" from "encoder-level broken". Compiled out
@@ -7396,25 +7471,6 @@ void Renderer::createRenderPipeline() {
                     sp.colorAttachmentFormats = { PixelFormat::RGBA16_FLOAT };
                     meshletSyntheticPipeline = rhi->createMeshPipeline(sp);
                 }
-
-                // Meshlet depth+normal pre-pass: same task+mesh shaders, MRT
-                // fragment into the PrePass targets (normal + albedo + depth),
-                // Less depth write (first writer). Keeps the meshlet pre-pass on
-                // the exact geometry the main meshlet pass draws.
-                d.stage = ShaderStage::Fragment; d.entryPoint = "fragmentPrePass";
-                meshletPrePassFragShader = rhi->createShader(d);
-                MeshPipelineDesc pp;
-                pp.taskShader = meshletTaskShader;
-                pp.meshShader = meshletMeshShader;
-                pp.fragmentShader = meshletPrePassFragShader;
-                pp.taskThreadgroupSize = 32;
-                pp.meshThreadgroupSize = 128;
-                pp.depthTest = true;
-                pp.depthWrite = true;
-                pp.depthCompareOp = CompareOp::Less;
-                pp.hasDepthAttachment = true;
-                pp.colorAttachmentFormats = { PixelFormat::RGBA16_FLOAT, PixelFormat::RGBA8_UNORM };
-                meshletPrePassPipeline = rhi->createMeshPipeline(pp);
             }
         }
 
@@ -7974,6 +8030,7 @@ void Renderer::stage(std::shared_ptr<RenderScene> scene) {
                 matData.alphaMode = mesh->material->alphaMode;
                 matData.alphaCutoff = mesh->material->alphaCutoff;
                 matData.doubleSided = mesh->material->doubleSided;
+                matData.useIBL = mesh->material->useIBL;
 
                 matData.albedoMap = mesh->material->albedoMap;
                 matData.normalMap = mesh->material->normalMap;
@@ -8092,32 +8149,14 @@ void Renderer::collectDrawables(entt::registry& registry, std::shared_ptr<Render
             drawable.transform = transform.worldTransform;
 
             // Transform AABB to world space
-            glm::vec3 minAABB = mesh->localAABBMin;
-            glm::vec3 maxAABB = mesh->localAABBMax;
-
-            glm::vec3 corners[8] = {
-                glm::vec3(minAABB.x, minAABB.y, minAABB.z),
-                glm::vec3(maxAABB.x, minAABB.y, minAABB.z),
-                glm::vec3(minAABB.x, maxAABB.y, minAABB.z),
-                glm::vec3(maxAABB.x, maxAABB.y, minAABB.z),
-                glm::vec3(minAABB.x, minAABB.y, maxAABB.z),
-                glm::vec3(maxAABB.x, minAABB.y, maxAABB.z),
-                glm::vec3(minAABB.x, maxAABB.y, maxAABB.z),
-                glm::vec3(maxAABB.x, maxAABB.y, maxAABB.z)
-            };
-
-            glm::vec3 worldMin(std::numeric_limits<float>::max());
-            glm::vec3 worldMax(std::numeric_limits<float>::lowest());
-
-            for (int i = 0; i < 8; i++) {
-                glm::vec4 worldPos = transform.worldTransform * glm::vec4(corners[i], 1.0f);
-                glm::vec3 p = glm::vec3(worldPos) / worldPos.w;
-                worldMin = glm::min(worldMin, p);
-                worldMax = glm::max(worldMax, p);
-            }
-
-            drawable.aabbMin = worldMin;
-            drawable.aabbMax = worldMax;
+            const glm::vec3 localCenter = (mesh->localAABBMin + mesh->localAABBMax) * 0.5f;
+            const glm::vec3 localHalf = mesh->localAABBMax - localCenter;
+            const glm::mat4& m = transform.worldTransform;
+            const glm::vec3 center(m * glm::vec4(localCenter, 1.0f));
+            const glm::vec3 half = glm::abs(glm::vec3(m[0])) * localHalf.x + glm::abs(glm::vec3(m[1])) * localHalf.y +
+                                   glm::abs(glm::vec3(m[2])) * localHalf.z;
+            drawable.aabbMin = center - half;
+            drawable.aabbMax = center + half;
 
             submitDrawable(drawable);
         }
@@ -8430,16 +8469,13 @@ void Renderer::drawGraphicsImGui() {
         if (gpuDrivenMode == GpuDrivenMode::BindlessMDI && !bindlessSelectable)
             gpuDrivenMode = GpuDrivenMode::Off;  // never stick on an unavailable mode
         ImGui::SameLine();
-        // Meshlet (task/mesh shaders): needs mesh-shader support AND the Phase-C
-        // draw path. Disabled until both hold.
-        const bool meshletSelectable = capabilities.meshShaders && kMeshletDrawImplemented;
+        const bool meshletSelectable = meshletPipelinesReady();
         ImGui::BeginDisabled(!meshletSelectable);
         if (ImGui::RadioButton("Meshlet", gpuDrivenMode == GpuDrivenMode::Meshlet))
             gpuDrivenMode = GpuDrivenMode::Meshlet;
         ImGui::EndDisabled();
         if (!meshletSelectable && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip(capabilities.meshShaders ? "Meshlet draw path not yet implemented (Phase C)"
-                                                       : "Mesh shaders unsupported on this device");
+            ImGui::SetTooltip("Needs mesh shaders and bindless textures");
         }
         if (gpuDrivenMode == GpuDrivenMode::Meshlet && !meshletSelectable)
             gpuDrivenMode = GpuDrivenMode::Off;  // never stick on an unavailable mode
@@ -9874,11 +9910,11 @@ void Renderer::renderToTexture(
     sortDrawables();
 
     std::vector<Vapor::InstanceData> rttInstances;
-    rttInstances.reserve(std::min<size_t>(visibleDrawables.size(), MAX_INSTANCES));
+    ensureInstanceCapacity(static_cast<Uint32>(visibleDrawables.size()));
+    rttInstances.reserve(visibleDrawables.size());
     std::vector<Uint32> rttDraws;  // drawable index per instance slot
     rttDraws.reserve(rttInstances.capacity());
     for (Uint32 drawableIdx : visibleDrawables) {
-        if (rttInstances.size() >= MAX_INSTANCES) break;
         const Drawable& drawable = frameDrawables[drawableIdx];
         if (drawable.mesh >= meshes.size()) continue;
         const RenderMesh& mesh = meshes[drawable.mesh];
@@ -9930,7 +9966,7 @@ void Renderer::renderToTexture(
         // Those buffers hold the MAIN view; sampling them here would paste the
         // main view's screen-space data over this view.
         rhi->setVertexBuffer(0, rttCameraBuffer, 0, sizeof(CameraRenderData));
-        rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+        rhi->setVertexBuffer(1, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         rhi->setVertexBuffer(2, rttInstanceBuffer, 0, sizeof(Vapor::InstanceData) * rttInstances.size());
 
         rhi->setFragmentBuffer(0, directionalLightBuffer, 0, sizeof(DirectionalLightData) * maxDirectionalLights);
@@ -9939,7 +9975,7 @@ void Renderer::renderToTexture(
         rhi->setFragmentBuffer(3, rttCameraBuffer, 0, sizeof(CameraRenderData));
         // Materials for the Metal PBR fragment's per-fragment fetch (buffer 11);
         // no-ops on Vulkan. See the main-pass note.
-        rhi->setFragmentBuffer(19, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_INSTANCES);
+        rhi->setFragmentBuffer(19, materialUniformBuffer, 0, sizeof(Vapor::MaterialData) * MAX_MATERIALS);
         glm::vec2 rttScreenSize(static_cast<float>(resource.width), static_cast<float>(resource.height));
         rhi->setFragmentBytes(&rttScreenSize, sizeof(glm::vec2), 4);
         glm::uvec3 gridSize(clusterGridSizeX, clusterGridSizeY, clusterGridSizeZ);

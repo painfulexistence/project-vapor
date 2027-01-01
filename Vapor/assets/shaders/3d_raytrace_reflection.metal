@@ -184,6 +184,8 @@ kernel void computeMain(
             float2 hitUV = w0 * float2(v0.uv) + bc.x * float2(v1.uv) + bc.y * float2(v2.uv);
             constexpr sampler albedoSampler(address::repeat, filter::linear, mip_filter::linear);
             base *= materialTexs[inst.materialID].albedo.sample(albedoSampler, hitUV, level(0.0)).rgb;
+            base *= w0 * unpack_unorm4x8_to_float(v0.color).rgb + bc.x * unpack_unorm4x8_to_float(v1.color).rgb +
+                    bc.y * unpack_unorm4x8_to_float(v2.color).rgb;
         } else {
             hitN = -R;
         }

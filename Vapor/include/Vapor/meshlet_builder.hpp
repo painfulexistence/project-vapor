@@ -13,6 +13,7 @@ public:
     static constexpr Uint32 MAX_MESHLET_TRIANGLES = 128;
 
     // Build meshletData for one mesh (no-op if already built or empty). Fills
-    // meshlets, meshletVertices, meshletTriangles, bounds, lodLevelCount.
-    static void build(Vapor::Mesh& mesh);
+    // meshlets, meshletVertices, meshletTriangles, bounds, lodLevelCount. Without
+    // `lod` only the finest clusters are built: half the data, and much faster.
+    static void build(Vapor::Mesh& mesh, bool lod = true);
 };
