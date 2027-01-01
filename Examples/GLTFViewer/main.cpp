@@ -24,6 +24,7 @@
 //   --meshlets            GPU-driven task/mesh shader path (for large scenes)
 //   --occlusion           ... with Hi-Z occlusion culling
 //   --eye x,y,z           start position          --look yaw,pitch  in degrees
+//   --sky file.hdr        light the scene with this environment instead of the built-in sky
 //   --screenshot out.png  write one frame without the UI, print its CPU cost, and quit
 //   --frames n            ... after n frames (default 60: the sky's IBL bake is done)
 // ============================================================================
@@ -169,7 +170,7 @@ auto main(int argc, char* args[]) -> int {
     bool meshlets = false, occlusion = false;
     glm::vec3 eye(3.0f, 2.5f, 5.0f);
     float yaw = 120.0f, pitch = 12.0f;  // back toward the origin, slightly down
-    std::string openFirst, screenshotPath;
+    std::string openFirst, skyPath, screenshotPath;
     unsigned long long screenshotFrame = 60;
     for (int i = 1; i < argc; i++) {
         const std::string arg = args[i];
@@ -179,6 +180,7 @@ auto main(int argc, char* args[]) -> int {
         else if (arg == "--occlusion") meshlets = occlusion = true;
         else if (arg == "--eye") i += std::sscanf(value, "%f,%f,%f", &eye.x, &eye.y, &eye.z) == 3;
         else if (arg == "--look") i += std::sscanf(value, "%f,%f", &yaw, &pitch) == 2;
+        else if (arg == "--sky") skyPath = args[++i < argc ? i : argc - 1];
         else if (arg == "--screenshot") screenshotPath = args[++i < argc ? i : argc - 1];
         else if (arg == "--frames") i += std::sscanf(value, "%llu", &screenshotFrame) == 1;
         else if (arg[0] != '-') openFirst = arg;
@@ -232,6 +234,8 @@ auto main(int argc, char* args[]) -> int {
 
     if (meshlets && !renderer->setMeshletRendering(true, occlusion))
         fmt::print(stderr, "GLTFViewer: no mesh shader support here, drawing without --meshlets\n");
+
+    if (!skyPath.empty()) renderer->loadHDRI(std::filesystem::absolute(skyPath).string());
 
     auto scene = std::make_shared<RenderScene>("gltfviewer");
     renderer->stage(scene);

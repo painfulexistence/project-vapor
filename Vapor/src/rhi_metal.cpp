@@ -1044,7 +1044,19 @@ void RHI_Metal::generateMipmaps(TextureHandle handle) {
     if (it == textures.end()) {
         return;
     }
-    ensureUploadBlit()->generateMipmaps(it->second.texture.get());
+    MTL::Texture* tex = it->second.texture.get();
+    // A texture the GPU wrote this frame needs its mips after that write. The
+    // upload blit runs before the frame, so it only suits uploaded textures.
+    const bool gpuWritten = tex->usage() & (MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderWrite);
+    if (!gpuWritten || !currentCommandBuffer) {
+        ensureUploadBlit()->generateMipmaps(tex);
+        return;
+    }
+    if (currentRenderEncoder) { currentRenderEncoder->endEncoding(); currentRenderEncoder = nullptr; }
+    if (currentComputeEncoder) { currentComputeEncoder->endEncoding(); currentComputeEncoder = nullptr; }
+    auto blit = currentCommandBuffer->blitCommandEncoder();
+    blit->generateMipmaps(tex);
+    blit->endEncoding();
 }
 
 void RHI_Metal::copyTexture(TextureHandle src, Uint32 srcMip, TextureHandle dst, Uint32 dstMip) {

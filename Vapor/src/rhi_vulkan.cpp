@@ -1735,7 +1735,10 @@ void RHI_Vulkan::generateMipmaps(TextureHandle handle) {
         return;
     }
 
-    VkCommandBuffer cmd = ensureUploadCmd();
+    // A texture the GPU wrote this frame needs its mips after that write. The
+    // upload commands run before the frame, so they only suit uploaded textures.
+    const bool gpuWritten = tex.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    VkCommandBuffer cmd = gpuWritten && currentCommandBuffer ? currentCommandBuffer : ensureUploadCmd();
 
     // sync2 pairs stage + access per barrier, so each transition can scope
     // precisely (BLIT for the blit chain, FRAGMENT_SHADER for the final
