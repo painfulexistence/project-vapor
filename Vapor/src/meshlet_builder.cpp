@@ -15,7 +15,7 @@
 
 using namespace Vapor;
 
-void MeshletBuilder::build(Mesh& mesh) {
+void MeshletBuilder::build(Mesh& mesh, bool lod) {
     mesh.meshletData.clear();
     if (mesh.indices.empty() || mesh.vertices.empty()) return;
     // clusterlod needs triangle lists.
@@ -44,6 +44,11 @@ void MeshletBuilder::build(Mesh& mesh) {
     //     looking ones). No effect on clusters that avoid the sloppy fallback.
     config.simplify_regularize = true;
     config.simplify_error_factor_sloppy = 4.0f;
+    if (!lod) {
+        // Every group is "stuck" at once: terminal, no coarser level.
+        config.simplify_ratio = 1.0f;
+        config.simplify_threshold = 0.0f;
+    }
 
     MeshletData& md = mesh.meshletData;
     std::vector<clodBounds> groupSimplified;  // indexed by clod group id

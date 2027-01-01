@@ -41,7 +41,7 @@ const float PI = 3.14159265359;
 vec2 rand2(uint seed) {
     uint s = seed * 747796405u + 2891336453u;
     uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return vec2(float(w >> 22u) / 4294967295.0,
+    return vec2(float(w >> 22u) / 1024.0,
                 float(w & 0x003FFFFFu) / 4194304.0);
 }
 

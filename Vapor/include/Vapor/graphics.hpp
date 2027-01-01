@@ -103,6 +103,7 @@ struct VertexData {
     glm::vec2 uv;
     glm::vec3 normal;
     glm::vec4 tangent;
+    Uint32 color = 0xFFFFFFFFu;  // RGBA8 unorm, linear; multiplies the base color
     // glm::vec3 bitangent;
 };
 

@@ -287,9 +287,19 @@ float3 FresnelSchlickRoughness(float cosTheta, float3 F0, float roughness) {
     return F0 + (max(float3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// A strongly mapped normal can face away from the viewer or mirror it below the
+// surface, where the environment is black. Light going down there bounces off
+// the surface again, so mirror it back up and return the normal that does that.
+float3 ReflectingNormal(float3 N, float3 Ng, float3 V) {
+    float3 R = reflect(-V, N);
+    float below = dot(R, Ng);
+    return below < 0.0 ? normalize(V + R - (2.0 * below - 1e-4) * Ng) : N;
+}
+
 // Calculate IBL (Image-Based Lighting) contribution
 float3 CalculateIBL(
     float3 norm,
+    float3 geomNorm,
     float3 viewDir,
     Surface surf,
     texturecube<float, access::sample> irradianceMap,
@@ -299,7 +309,8 @@ float3 CalculateIBL(
     constexpr sampler cubeSampler(filter::linear, mip_filter::linear);
     constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
 
-    float NdotV = max(dot(norm, viewDir), 0.0);
+    float3 reflNorm = ReflectingNormal(norm, geomNorm, viewDir);
+    float NdotV = max(dot(reflNorm, viewDir), 0.0);
 
     // Calculate F0 (reflectance at normal incidence)
     float3 F0 = float3(0.04);
@@ -317,7 +328,7 @@ float3 CalculateIBL(
     float3 diffuseIBL = irradiance * surf.color * kD;
 
     // Specular IBL: sample pre-filtered environment map
-    float3 R = reflect(-viewDir, norm);
+    float3 R = reflect(-viewDir, reflNorm);
     const float MAX_REFLECTION_LOD = 4.0;
     float mipLevel = surf.roughness * MAX_REFLECTION_LOD;
     float3 prefilteredColor = prefilterMap.sample(cubeSampler, R, level(mipLevel)).rgb;
@@ -335,6 +346,7 @@ float3 CalculateIBL(
 // as the combined overload above.
 void CalculateIBL(
     float3 norm,
+    float3 geomNorm,
     float3 viewDir,
     Surface surf,
     texturecube<float, access::sample> irradianceMap,
@@ -346,7 +358,8 @@ void CalculateIBL(
     constexpr sampler cubeSampler(filter::linear, mip_filter::linear);
     constexpr sampler lutSampler(filter::linear, address::clamp_to_edge);
 
-    float NdotV = max(dot(norm, viewDir), 0.0);
+    float3 reflNorm = ReflectingNormal(norm, geomNorm, viewDir);
+    float NdotV = max(dot(reflNorm, viewDir), 0.0);
 
     float3 F0 = mix(float3(0.04), surf.color, surf.metallic);
     float3 F = FresnelSchlickRoughness(NdotV, F0, surf.roughness);
@@ -355,7 +368,7 @@ void CalculateIBL(
     float3 irradiance = irradianceMap.sample(cubeSampler, norm).rgb;
     float3 diffuseIBL = irradiance * surf.color * kD;
 
-    float3 R = reflect(-viewDir, norm);
+    float3 R = reflect(-viewDir, reflNorm);
     const float MAX_REFLECTION_LOD = 4.0;
     float3 prefilteredColor = prefilterMap.sample(cubeSampler, R, level(surf.roughness * MAX_REFLECTION_LOD)).rgb;
     float2 brdf = brdfLUT.sample(lutSampler, float2(NdotV, surf.roughness)).rg;

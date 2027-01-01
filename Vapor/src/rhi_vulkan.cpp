@@ -425,9 +425,9 @@ void RHI_Vulkan::createDescriptorInfrastructure() {
     if (meshShadersEnabled) {
         graphicsStageFlags |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
     }
-    auto makeBufferSetLayout = [&]() {
-        VkDescriptorSetLayoutBinding bindings[BINDINGS_PER_SET];
-        for (Uint32 i = 0; i < BINDINGS_PER_SET; i++) {
+    auto makeBufferSetLayout = [&](Uint32 count) {
+        VkDescriptorSetLayoutBinding bindings[MESH_BINDINGS_PER_SET];
+        for (Uint32 i = 0; i < count; i++) {
             bindings[i] = {};
             bindings[i].binding = i;
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -436,7 +436,7 @@ void RHI_Vulkan::createDescriptorInfrastructure() {
         }
         VkDescriptorSetLayoutCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        info.bindingCount = BINDINGS_PER_SET;
+        info.bindingCount = count;
         info.pBindings = bindings;
         VkDescriptorSetLayout layout;
         if (vkCreateDescriptorSetLayout(device, &info, nullptr, &layout) != VK_SUCCESS) {
@@ -444,8 +444,8 @@ void RHI_Vulkan::createDescriptorInfrastructure() {
         }
         return layout;
     };
-    vertexBufferSetLayout = makeBufferSetLayout();
-    fragmentBufferSetLayout = makeBufferSetLayout();
+    vertexBufferSetLayout = makeBufferSetLayout(vertexBindingCount());
+    fragmentBufferSetLayout = makeBufferSetLayout(BINDINGS_PER_SET);
 
     {
         VkDescriptorSetLayoutBinding bindings[TEXTURE_BINDINGS_PER_SET];
@@ -703,13 +703,13 @@ void RHI_Vulkan::flushDescriptors() {
     // added or BINDINGS_PER_SET changes (else vkUpdateDescriptorSets corrupts).
     // Write only the slots that have been bound; untouched slots stay
     // undefined, which is fine as long as no bound shader statically uses them.
-    VkWriteDescriptorSet writes[BINDINGS_PER_SET * 2 + TEXTURE_BINDINGS_PER_SET];
-    VkDescriptorBufferInfo bufferInfos[BINDINGS_PER_SET * 2];
+    VkWriteDescriptorSet writes[MESH_BINDINGS_PER_SET + BINDINGS_PER_SET + TEXTURE_BINDINGS_PER_SET];
+    VkDescriptorBufferInfo bufferInfos[MESH_BINDINGS_PER_SET + BINDINGS_PER_SET];
     VkDescriptorImageInfo imageInfos[TEXTURE_BINDINGS_PER_SET];
     Uint32 writeCount = 0, bufferCount = 0, imageCount = 0;
 
-    auto writeBuffers = [&](const BufferBinding* bindings, VkDescriptorSet set) {
-        for (Uint32 i = 0; i < BINDINGS_PER_SET; i++) {
+    auto writeBuffers = [&](const BufferBinding* bindings, Uint32 count, VkDescriptorSet set) {
+        for (Uint32 i = 0; i < count; i++) {
             if (bindings[i].buffer == VK_NULL_HANDLE) continue;
             VkDescriptorBufferInfo& info = bufferInfos[bufferCount++];
             info = { bindings[i].buffer, bindings[i].offset, bindings[i].range };
@@ -723,8 +723,8 @@ void RHI_Vulkan::flushDescriptors() {
             w.pBufferInfo = &info;
         }
     };
-    writeBuffers(boundVertexBuffers, sets[0]);
-    writeBuffers(boundFragmentBuffers, sets[1]);
+    writeBuffers(boundVertexBuffers, vertexBindingCount(), sets[0]);
+    writeBuffers(boundFragmentBuffers, BINDINGS_PER_SET, sets[1]);
 
     for (Uint32 i = 0; i < TEXTURE_BINDINGS_PER_SET; i++) {
         if (boundTextures[i].view == VK_NULL_HANDLE) continue;
@@ -1735,7 +1735,10 @@ void RHI_Vulkan::generateMipmaps(TextureHandle handle) {
         return;
     }
 
-    VkCommandBuffer cmd = ensureUploadCmd();
+    // A texture the GPU wrote this frame needs its mips after that write. The
+    // upload commands run before the frame, so they only suit uploaded textures.
+    const bool gpuWritten = tex.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    VkCommandBuffer cmd = gpuWritten && currentCommandBuffer ? currentCommandBuffer : ensureUploadCmd();
 
     // sync2 pairs stage + access per barrier, so each transition can scope
     // precisely (BLIT for the blit chain, FRAGMENT_SHADER for the final
@@ -2410,7 +2413,7 @@ void RHI_Vulkan::setStorageBuffer(Uint32 set, Uint32 binding, BufferHandle buffe
 
 void RHI_Vulkan::setVertexBuffer(Uint32 binding, BufferHandle buffer, size_t offset, size_t range) {
     auto it = buffers.find(buffer.id);
-    if (it == buffers.end() || binding >= BINDINGS_PER_SET) {
+    if (it == buffers.end() || binding >= vertexBindingCount()) {
         return;
     }
     // Skip redundant re-binds: the renderer re-binds the same frame/instance
@@ -3657,6 +3660,9 @@ void RHI_Vulkan::computeBarrier() {
     // args buffer is visible to a following drawIndexedIndirect.
     b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    if (meshShadersEnabled) {
+        b.dstStageMask |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+    }
     b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
     VkDependencyInfo dep{};

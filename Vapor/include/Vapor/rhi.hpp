@@ -318,7 +318,7 @@ struct MeshPipelineDesc {
     // caps the mesh grid at 0, so the object->mesh handoff emits nothing.
     // payloadBytes must cover the task payload struct; maxMeshThreadgroupsPerObject
     // caps each object threadgroup's set_threadgroups_per_grid.
-    Uint32 payloadBytes = 128;                 // MeshletPayload = uint[32]
+    Uint32 payloadBytes = 144;                 // MeshletPayload = uint[33], rounded up
     Uint32 maxMeshThreadgroupsPerObject = 32;  // <= task threads per group
     BlendMode blendMode = BlendMode::Opaque;
     bool depthTest = true;
@@ -615,7 +615,7 @@ public:
     // Object (task) stage texture for mesh pipelines — e.g. the Hi-Z pyramid the
     // meshlet cull samples. setTexture() only reaches the fragment stage; the
     // object stage has its own texture namespace. No-op default (only the Metal
-    // mesh path needs it; the Vulkan meshlet path is inactive on MoltenVK).
+    // mesh path needs it; on Vulkan the instance cull does the Hi-Z test).
     virtual void setObjectTexture(Uint32 /*binding*/, TextureHandle /*texture*/, SamplerHandle /*sampler*/) {}
 
     // Stage-specific buffer binding.

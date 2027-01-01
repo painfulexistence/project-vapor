@@ -138,10 +138,26 @@ struct alignas(16) InstanceData {
     Uint32 rtVertexOffset;
     Uint32 rtIndexOffset;
     glm::vec3 AABBMin;
-    float _pad2;
+    Uint32 meshletOffset;  // this mesh's range in the global meshlet buffers
     glm::vec3 AABBMax;
-    float _pad3;
+    Uint32 meshletCount;   // low 24 bits = count, high 8 = kInstance* flags
     glm::vec4 boundingSphere;
+};
+static_assert(sizeof(InstanceData) == 160);
+
+// Flags packed above InstanceData::meshletCount. Mirrored in MeshletCull.comp,
+// Meshlet.task and 3d_common.metal.
+constexpr Uint32 kInstanceMeshletCountMask = 0x00FFFFFFu;
+constexpr Uint32 kInstanceDoubleSided = 1u << 24;  // no cone cull, no back-face cull
+constexpr Uint32 kInstanceCastShadow  = 1u << 25;
+constexpr Uint32 kInstanceMeshletLod  = 1u << 26;  // apply the cluster-LOD cut
+
+// One view the meshlet cull runs for: the camera (0) or a shadow map (1..4 =
+// cascades 0-2, near map). LOD always follows the camera, so a shadow is cast
+// by the same clusters the camera sees.
+struct alignas(16) MeshletView {
+    glm::mat4 viewProj;
+    glm::vec4 frustumPlanes[6];
 };
 
 // Indirect draw arguments produced by the GPU cull compute pass.

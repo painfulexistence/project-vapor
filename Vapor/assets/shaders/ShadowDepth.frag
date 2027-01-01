@@ -1,4 +1,7 @@
 #version 450
+#ifdef BINDLESS
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 // Depth-only shadow pass: no color output; depth is written by the fixed
 // function. The only fragment work is the glTF MASK alpha cutout — MASK
 // foliage must punch holes in the shadow map instead of casting solid quads.
@@ -6,8 +9,13 @@
 // geometry stays a pure depth write. NOTE: no early_fragment_tests here —
 // discard requires late depth.
 
+#ifndef BINDLESS
 layout(location = 0) in vec2 fragUV;
 layout(location = 1) flat in uint fragMaterialID;
+#else  // meshlet shadow pass: Meshlet.mesh's output locations
+layout(location = 1) in vec2 fragUV;
+layout(location = 4) flat in uint fragMaterialID;
+#endif
 
 // Must match Vapor::MaterialData (same block as RHIMain.frag / PrePass.frag).
 struct MaterialData {
@@ -38,7 +46,13 @@ layout(std430, set = 0, binding = 1) readonly buffer MaterialBuf {
     MaterialData materials[];
 };
 
+#ifndef BINDLESS
 layout(set = 2, binding = 0) uniform sampler2D albedoMap;
+#else
+layout(set = 3, binding = 0) uniform texture2D bindlessTextures[];
+layout(set = 3, binding = 1) uniform sampler bindlessSampler;
+#define albedoMap sampler2D(bindlessTextures[nonuniformEXT(fragMaterialID * 6u)], bindlessSampler)
+#endif
 
 void main() {
     MaterialData mat = materials[fragMaterialID];

@@ -23,6 +23,7 @@ struct VertexData {
     packed_float2 uv;
     packed_float3 normal;
     packed_float4 tangent;
+    uint color;  // RGBA8 unorm, linear; multiplies the base color
 };
 
 struct CameraData {
@@ -51,10 +52,27 @@ struct InstanceData {
     // is unchanged and stays byte-identical with Vapor::InstanceData.
     uint rtVertexOffset;
     uint rtIndexOffset;
-    float3 AABBMin;
-    float3 AABBMax;
+    packed_float3 AABBMin;
+    uint meshletOffset;  // this mesh's range in the global meshlet buffers
+    packed_float3 AABBMax;
+    uint meshletCount;   // low 24 bits = count, high 8 = kInstance* flags
     float4 boundingSphere; // x, y, z, radius
 };
+
+// One view the meshlet path culls and draws against (Vapor::MeshletView).
+struct MeshletView {
+    float4x4 viewProj;
+    float4 frustumPlanes[6];  // normalized, point inward
+};
+
+// The meshlet draw grid is this wide and as tall as needed (MeshletCull.comp).
+constant uint kTaskGridWidth = 256u;
+
+// Flags packed above InstanceData::meshletCount (graphics_gpu_structs.hpp).
+constant uint kInstanceMeshletCountMask = 0x00FFFFFFu;
+constant uint kInstanceDoubleSided = 1u << 24;
+constant uint kInstanceCastShadow  = 1u << 25;
+constant uint kInstanceMeshletLod  = 1u << 26;
 
 struct MaterialData {
     float4 baseColorFactor;
@@ -214,7 +232,7 @@ float3x3 inverse(float3x3 const m) {
 float2 random(uint seed) {
     uint s = seed * 747796405u + 2891336453u;
     uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return float2(float(w >> 22u) / 4294967295.0f,
+    return float2(float(w >> 22u) / 1024.0f,
                  float(w & 0x003FFFFFu) / 4194304.0f);
 }
 

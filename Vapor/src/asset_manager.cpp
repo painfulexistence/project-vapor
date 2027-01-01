@@ -4,6 +4,8 @@
 #include <SDL3/SDL_stdinc.h>
 #include <filesystem>
 #include <fmt/core.h>
+#include <glm/gtc/color_space.hpp>
+#include <glm/packing.hpp>
 #include <glm/ext/matrix_float4x4.hpp>
 #include <glm/ext/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -252,15 +254,15 @@ auto AssetManager::loadGLTF(const std::string& filename) -> Vapor::SceneBlueprin
             material->alphaMode = AlphaMode::OPAQUE;
         material->alphaCutoff = mat.alphaCutoff;
         material->doubleSided = mat.doubleSided;
+        // glTF color factors are linear; the shaders linearize texture x factor,
+        // so ours are sRGB-encoded.
+        const auto& baseColor = mat.pbrMetallicRoughness.baseColorFactor;
         material->baseColorFactor = glm::vec4(
-            mat.pbrMetallicRoughness.baseColorFactor[0],
-            mat.pbrMetallicRoughness.baseColorFactor[1],
-            mat.pbrMetallicRoughness.baseColorFactor[2],
-            mat.pbrMetallicRoughness.baseColorFactor[3]
-        );
+            glm::convertLinearToSRGB(glm::vec3(baseColor[0], baseColor[1], baseColor[2])), baseColor[3]);
         material->metallicFactor = mat.pbrMetallicRoughness.metallicFactor;
         material->roughnessFactor = mat.pbrMetallicRoughness.roughnessFactor;
-        material->emissiveFactor = glm::vec3(mat.emissiveFactor[0], mat.emissiveFactor[1], mat.emissiveFactor[2]);
+        material->emissiveFactor = glm::convertLinearToSRGB(
+            glm::vec3(mat.emissiveFactor[0], mat.emissiveFactor[1], mat.emissiveFactor[2]));
         material->normalScale = mat.normalTexture.scale;
         material->occlusionStrength = mat.occlusionTexture.strength;
         const auto assignTex = [&](int idx, std::shared_ptr<Image>& slot) {
@@ -319,6 +321,17 @@ auto AssetManager::loadGLTF(const std::string& filename) -> Vapor::SceneBlueprin
             if (ext != mat.extensions.end() && ext->second.Has("specularFactor")) {
                 material->specular = static_cast<float>(ext->second.Get("specularFactor").GetNumberAsDouble());
             }
+
+            // Unlit: a black surface that emits its base color.
+            if (mat.extensions.contains("KHR_materials_unlit")) {
+                material->emissiveMap = material->albedoMap;
+                material->emissiveFactor = glm::vec3(material->baseColorFactor);
+                material->emissiveStrength = 1.0f;
+                material->baseColorFactor = glm::vec4(0.0f, 0.0f, 0.0f, material->baseColorFactor.a);
+                material->specular = 0.0f;
+                material->metallicFactor = 0.0f;
+                material->roughnessFactor = 1.0f;
+            }
         }
 
         bp.materials.push_back(material);
@@ -362,6 +375,25 @@ auto AssetManager::loadGLTF(const std::string& filename) -> Vapor::SceneBlueprin
         default:
             return { 0.0f, 0.0f };
         }
+    };
+
+    // COLOR_0: vec3 or vec4, float or normalized u8/u16. Linear; packed to RGBA8.
+    const auto readColor = [&](const tinygltf::Accessor& acc, size_t i) -> Uint32 {
+        const auto& bv = model.bufferViews[acc.bufferView];
+        const int channels = tinygltf::GetNumComponentsInType(acc.type);
+        const uint8_t* base = model.buffers[bv.buffer].data.data() + bv.byteOffset + acc.byteOffset +
+                              i * acc.ByteStride(bv);
+        glm::vec4 color(1.0f);
+        for (int c = 0; c < channels; ++c) {
+            switch (acc.componentType) {
+            case TINYGLTF_COMPONENT_TYPE_FLOAT: color[c] = reinterpret_cast<const float*>(base)[c]; break;
+            case TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE: color[c] = base[c] / 255.0f; break;
+            case TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT:
+                color[c] = reinterpret_cast<const Uint16*>(base)[c] / 65535.0f;
+                break;
+            }
+        }
+        return glm::packUnorm4x8(color);
     };
 
     // KHR_lights_punctual: tinygltf parses the extension into model.lights and
@@ -435,6 +467,12 @@ auto AssetManager::loadGLTF(const std::string& filename) -> Vapor::SceneBlueprin
                 const auto& acc = model.accessors[prim.attributes.at("TEXCOORD_0")];
                 for (size_t i = 0; i < vCount; i++)
                     mesh->vertices[i].uv = readTexcoord(acc, i);
+            }
+
+            if (hasColor) {
+                const auto& acc = model.accessors[prim.attributes.at("COLOR_0")];
+                for (size_t i = 0; i < vCount; i++)
+                    mesh->vertices[i].color = readColor(acc, i);
             }
 
             if (prim.indices >= 0) {

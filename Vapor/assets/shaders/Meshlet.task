@@ -1,13 +1,16 @@
 #version 450
 #extension GL_EXT_mesh_shader : require
-// Meshlet task (amplification) stage — Vulkan backend. One thread per meshlet:
-// frustum + backface-cone cull, then the two-sphere cluster-LOD cut (draw a
-// cluster iff the coarser parent is over the error threshold and this cluster
-// is at/under it — see clusterlod.h). Survivor indices go to the mesh stage via
-// the task payload. Mirror of 3d_meshlet.metal's objectMain.
+// Meshlet task (amplification) stage — Vulkan backend. One workgroup per task
+// record written by MeshletCull.comp (up to 32 meshlets of one visible
+// instance), one thread per meshlet: frustum + backface-cone cull, then the
+// two-sphere cluster-LOD cut (draw a cluster iff the coarser parent is over the
+// error threshold and this cluster is at/under it — see clusterlod.h). Survivor
+// indices go to the mesh stage via the task payload. Mirror of 3d_meshlet.metal's
+// objectMain.
 //
 // Bindings (set 0 via RHI::setVertexBuffer; matches the main-pass convention):
-//   0 = CameraBuf, 2 = InstanceBuf, 6 = MeshletBoundsBuf
+//   0 = CameraBuf, 2 = InstanceBuf, 6 = MeshletBoundsBuf, 8 = MeshletTaskBuf,
+//   9 = MeshletViewBuf
 // Push constants: MeshletParams at offset 0 (setVertexBytes binding 8).
 
 layout(local_size_x = 32) in;
@@ -37,9 +40,9 @@ struct InstanceData {
     uint primitiveMode;
     uvec2 _pad1;
     vec3 aabbMin;
-    float _pad2;
+    uint meshletOffset;
     vec3 aabbMax;
-    float _pad3;
+    uint meshletCount;    // low 24 bits = count, high 8 = kInstance* flags
     vec4 boundingSphere;
 };
 
@@ -64,14 +67,30 @@ layout(std430, set = 0, binding = 0) readonly buffer CameraBuf { CameraData cam;
 layout(std430, set = 0, binding = 2) readonly buffer InstanceBuf { InstanceData instances[]; };
 layout(std430, set = 0, binding = 6) readonly buffer MeshletBoundsBuf { MeshletBounds bounds[]; };
 
+// Filled by MeshletCull.comp: two headers {groupsX, groupsY, groupsZ, count}
+// (single-sided, double-sided), then the records {instanceID, first meshlet,
+// meshlet count, 0}.
+layout(std430, set = 0, binding = 8) readonly buffer MeshletTaskBuf { uvec4 taskData[]; };
+
+struct MeshletView {
+    mat4 viewProj;
+    vec4 frustumPlanes[6];
+};
+layout(std430, set = 0, binding = 9) readonly buffer MeshletViewBuf { MeshletView views[]; };
+
 layout(push_constant) uniform MeshletParams {
-    uint instanceID;
-    uint meshletOffset;   // this mesh's range in the global meshlet buffers
-    uint meshletCount;
+    uint listIndex;       // 0 = single-sided, 1 = double-sided
+    uint listBase;        // first record of the list in taskData
+    uint viewIndex;       // 0 = camera, 1..4 = shadow views
     float errorThreshold; // screen fraction (pixel error / screen height)
 };
 
+const uint kInstanceDoubleSided = 1u << 24;
+const uint kInstanceMeshletLod = 1u << 26;
+const uint kTaskGridWidth = 256u;  // must match MeshletCull.comp
+
 struct TaskPayload {
+    uint instanceID;
     uint meshletIndices[32];  // global meshlet indices of the survivors
 };
 taskPayloadSharedEXT TaskPayload payload;
@@ -92,28 +111,34 @@ void main() {
     if (gl_LocalInvocationIndex == 0u) visibleCount = 0u;
     barrier();
 
-    uint local = gl_GlobalInvocationID.x;
-    if (local < meshletCount) {
-        uint mi = meshletOffset + local;
+    // The grid is rounded up to whole rows, so its tail has no record.
+    uint record = gl_WorkGroupID.y * kTaskGridWidth + gl_WorkGroupID.x;
+    uvec4 task = record < taskData[listIndex].w ? taskData[listBase + record] : uvec4(0u);
+
+    if (gl_LocalInvocationIndex < task.z) {
+        uint mi = task.y + gl_LocalInvocationIndex;
         MeshletBounds b = bounds[mi];
-        mat4 model = instances[instanceID].model;
+        mat4 model = instances[task.x].model;
+        uint flags = instances[task.x].meshletCount;
         float maxScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
 
         // Debug bypass: a negative threshold means "emit everything" — skips
         // frustum, cone, AND the LOD cut (mirror of 3d_meshlet.metal).
         bool cullBypass = errorThreshold < 0.0;
 
-        // Frustum: world-space sphere vs the camera planes.
+        // Frustum: world-space sphere vs the view's planes.
         vec3 wc = (model * vec4(b.cullSphere.xyz, 1.0)).xyz;
         float wr = b.cullSphere.w * maxScale;
         bool visible = true;
         for (int i = 0; i < 6 && !cullBypass; ++i) {
-            vec4 plane = cam.frustumPlanes[i];
+            vec4 plane = views[viewIndex].frustumPlanes[i];
             if (dot(plane.xyz, wc) + plane.w < -wr) { visible = false; break; }
         }
 
-        // Backface cone (meshopt): cull when the whole cluster faces away.
-        if (visible && !cullBypass && b.coneAxisCutoff.w < 1.0) {
+        // Backface cone (meshopt): cull when the whole cluster faces away from
+        // the camera. Shadow views draw back faces, so they skip it.
+        if (visible && !cullBypass && viewIndex == 0u && (flags & kInstanceDoubleSided) == 0u &&
+            b.coneAxisCutoff.w < 1.0) {
             vec3 apexW = (model * vec4(b.coneApex.xyz, 1.0)).xyz;
             vec3 axisW = normalize(mat3(model) * b.coneAxisCutoff.xyz);
             if (dot(normalize(apexW - cam.position), axisW) >= b.coneAxisCutoff.w) {
@@ -122,10 +147,12 @@ void main() {
         }
 
         // Two-sphere LOD cut: parent too coarse AND this cluster fine enough.
+        // LOD off for this instance -> threshold 0 keeps only the finest clusters.
         if (visible && !cullBypass) {
-            bool parentTooCoarse = projectError(b.parentSphere, b.parentError, model, maxScale) > errorThreshold;
+            float threshold = (flags & kInstanceMeshletLod) != 0u ? errorThreshold : 0.0;
+            bool parentTooCoarse = projectError(b.parentSphere, b.parentError, model, maxScale) > threshold;
             bool thisFineEnough = (b.refined < 0) ||
-                (projectError(b.lodSphere, b.lodError, model, maxScale) <= errorThreshold);
+                (projectError(b.lodSphere, b.lodError, model, maxScale) <= threshold);
             visible = parentTooCoarse && thisFineEnough;
         }
 
@@ -136,5 +163,6 @@ void main() {
     }
 
     barrier();
+    payload.instanceID = task.x;
     EmitMeshTasksEXT(visibleCount, 1u, 1u);
 }

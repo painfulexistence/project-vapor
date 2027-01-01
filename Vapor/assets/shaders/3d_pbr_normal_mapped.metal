@@ -54,6 +54,7 @@ struct RasterizerData {
     float4 worldTangent;
     float3 scaledLocalPos;
     float3 localNormal;
+    float3 tint;  // instance color x vertex color (linear)
     // Material is fetched by id in the fragment (materials[materialID]), NOT
     // passed through inter-stage: the full 112-byte MaterialData overflowed
     // Metal's per-vertex output capacity, corrupting varyings and dropping
@@ -96,6 +97,7 @@ vertex RasterizerData vertexMain(
     // Material fetched in the fragment by this id (not passed through
     // inter-stage — see RasterizerData).
     vert.materialID = instances[iid].materialID;
+    vert.tint = instances[iid].color.rgb * unpack_unorm4x8_to_float(in[actualVertexID].color).rgb;
     
     // Pass scaled local position and local normal for Object Space Triplanar
     float3 scale = float3(length(model[0].xyz), length(model[1].xyz), length(model[2].xyz));
@@ -236,7 +238,7 @@ fragment float4 fragmentMain(
         discard_fragment();
     }
     Surface surf;
-    surf.color = srgbToLinear(baseColor.rgb * material.baseColorFactor.rgb);
+    surf.color = srgbToLinear(baseColor.rgb * material.baseColorFactor.rgb) * in.tint;
     surf.ao = matOcclusion.sample(s, in.uv).r * material.occlusionStrength;
     surf.roughness = matRoughness.sample(s, in.uv).g * material.roughnessFactor;
     surf.metallic = matMetallic.sample(s, in.uv).b * material.metallicFactor;
@@ -557,7 +559,7 @@ fragment float4 fragmentMain(
     float3 iblDiffuse  = float3(0.0);
     float3 iblSpecular = float3(0.0);
     if (material.iblEnabled > 0.5) {
-        CalculateIBL(norm, viewDir, surf, irradianceMap, prefilterMap, brdfLUT, iblDiffuse, iblSpecular);
+        CalculateIBL(norm, N, viewDir, surf, irradianceMap, prefilterMap, brdfLUT, iblDiffuse, iblSpecular);
         // Weather dims the baked environment under heavy cloud (from #80). Apply
         // at the source so both the diffuse branch and the specular composite
         // below carry it; RT reflection stays undimmed (it already reflects the

@@ -327,9 +327,12 @@ private:
 
     // Buffer + storage-image sets stay at 8: MoltenVK/Metal caps
     // maxPerStageDescriptorStorageImages (and storage buffers) at 8, so bumping
-    // these would fail pipeline-layout creation. The meshlet vertex-stage binds
-    // (slots 0-7) fit exactly.
+    // these would fail pipeline-layout creation.
     static constexpr Uint32 BINDINGS_PER_SET = 8;
+    // The vertex buffer set grows to 10 on devices with mesh shaders (never
+    // MoltenVK): the meshlet path binds its task records and views at 8 and 9.
+    static constexpr Uint32 MESH_BINDINGS_PER_SET = 10;
+    Uint32 vertexBindingCount() const { return meshShadersEnabled ? MESH_BINDINGS_PER_SET : BINDINGS_PER_SET; }
     // The texture set (combined image samplers, device limit >= 16) holds the 10
     // material/shadow/AO/SSCS/near samplers (b0-b9) plus the 3 IBL maps the main
     // pass now samples: irradiance cube (b10), prefilter cube (b11), BRDF LUT
@@ -359,7 +362,7 @@ private:
     // (partially bound, update-after-bind), binding 1 = one linear-repeat
     // sampler. Tables are persistent update-after-bind sets from their own pool.
     bool descriptorIndexingEnabled = false;
-    static constexpr Uint32 BINDLESS_TABLE_CAPACITY = 30720;  // >= MAX_INSTANCES * 6
+    static constexpr Uint32 BINDLESS_TABLE_CAPACITY = 30720;  // >= Renderer::MAX_MATERIALS * 6
     VkDescriptorSetLayout bindlessSetLayout = VK_NULL_HANDLE;  // set 3
     VkDescriptorPool bindlessPool = VK_NULL_HANDLE;
     VkSampler bindlessSampler = VK_NULL_HANDLE;
@@ -372,7 +375,7 @@ private:
     // (no VkBuffer behind it — binding goes through vkCmdBindDescriptorSets).
     std::unordered_map<Uint32, BindlessTableResource> bindlessTables;
 
-    BufferBinding boundVertexBuffers[BINDINGS_PER_SET];
+    BufferBinding boundVertexBuffers[MESH_BINDINGS_PER_SET];
     BufferBinding boundFragmentBuffers[BINDINGS_PER_SET];
     TextureBinding boundTextures[TEXTURE_BINDINGS_PER_SET];
     bool descriptorsDirty = true;

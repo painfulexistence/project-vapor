@@ -5,6 +5,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
+#include "Vapor/asset_manager.hpp"
 #include "Vapor/components.hpp"
 #include "Vapor/fsm.hpp"
 #include "Vapor/render_scene.hpp"
@@ -525,4 +526,38 @@ TEST_CASE("blueprint cook round-trips primitives (format v3)", "[scene_blueprint
     CHECK(back.entities[0].primitive.size == Catch::Approx(0.4f));
     CHECK(back.entities[0].primitive.height == Catch::Approx(1.8f));
     CHECK(back.entities[0].primitive.material == 0);
+}
+
+// ── glTF import ─────────────────────────────────────────────────────────────
+
+TEST_CASE("glTF COLOR_0 and doubleSided reach the mesh and material", "[scene_blueprint][gltf]") {
+    namespace fs = std::filesystem;
+    const fs::path file = fs::temp_directory_path() / "vapor_vertex_color_test.gltf";
+    std::ofstream(file) << R"({
+        "asset": { "version": "2.0" }, "scene": 0, "scenes": [ { "nodes": [0] } ], "nodes": [ { "mesh": 0 } ],
+        "meshes": [ { "primitives": [ {
+            "attributes": { "POSITION": 0, "COLOR_0": 1 }, "indices": 2, "material": 0 } ] } ],
+        "materials": [ { "doubleSided": true } ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+            { "bufferView": 1, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC4" },
+            { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" } ],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 12 },
+            { "buffer": 0, "byteOffset": 48, "byteLength": 6 } ],
+        "buffers": [ { "byteLength": 56, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA/wAz/wD/AP8AAP+AAAABAAIAAAA=" } ]
+    })";
+
+    SceneBlueprint bp = AssetManager::loadModel(file.string());
+    fs::remove(file);
+    REQUIRE(bp.ok);
+    REQUIRE(bp.meshes.size() == 1);
+    REQUIRE(bp.meshes[0]->vertices.size() == 3);
+    // RGBA8, red in the low byte.
+    CHECK(bp.meshes[0]->vertices[0].color == 0xFF3300FFu);
+    CHECK(bp.meshes[0]->vertices[1].color == 0xFF00FF00u);
+    CHECK(bp.meshes[0]->vertices[2].color == 0x80FF0000u);
+    REQUIRE(bp.meshes[0]->material);
+    CHECK(bp.meshes[0]->material->doubleSided);
 }

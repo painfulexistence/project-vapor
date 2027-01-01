@@ -13,6 +13,7 @@
 #include <chrono>
 #include <functional>
 #include <unordered_map>
+#include <array>
 #include <vector>
 #include <memory>
 
@@ -380,6 +381,7 @@ public:
     // path is used unchanged.
     void setGpuDrivenCulling(bool enabled) { gpuDrivenMode = enabled ? GpuDrivenMode::Indirect : GpuDrivenMode::Off; }
     bool isGpuDrivenCulling() const { return gpuDrivenIndirect(); }
+    bool setMeshletRendering(bool enabled, bool occlusion = false) override;
 
     // Load an equirectangular HDR image as the IBL environment (see IBLSource).
     void loadHDRI(const std::string& path) override;
@@ -559,7 +561,7 @@ private:
         // Main-pass geometry submissions this frame. The clearest "is MDI/GPU-
         // driven actually engaged" signal: CPU/per-object issue ~one draw per
         // object, MDI issues ~one drawIndexedIndirect per material, meshlet issues
-        // one drawMeshTasks per instance.
+        // two indirect draws (single- and double-sided) however large the scene.
         Uint32 mainDrawCalls = 0;
         const char* mainPath = "CPU";  // "CPU" | "Indirect" | "MDI" | "BindlessMDI" | "Meshlet"
     } lastFrameStats;
@@ -590,12 +592,18 @@ private:
     // Texture cache (path -> TextureId)
     std::unordered_map<std::string, TextureId> textureCache;
 
-    // Mapping from drawable index to instance ID (for correct instance data indexing)
-    std::unordered_map<Uint32, Uint32> drawableToInstanceID;
+    // Drawable index -> instance ID (for correct instance data indexing);
+    // kNoInstance until updateBuffers assigns one.
+    static constexpr Uint32 kNoInstance = UINT32_MAX;
+    std::vector<Uint32> drawableToInstanceID;
+    std::vector<Vapor::InstanceData> instanceData;  // scratch: kept so its pages stay mapped
     // Instances uploaded this frame: visible drawables first (ids 0..V-1),
     // then camera-culled ones (shadow casters). Shadow passes bind/draw the
     // full range; main/pre passes keep using only the visible prefix.
     Uint32 totalInstanceCount = 0;
+    // Instances the per-instance buffers can hold; grows with the scene.
+    Uint32 instanceCapacity = 0;
+    void ensureInstanceCapacity(Uint32 count);
 
     // ========================================================================
     // Per-Frame Data
@@ -643,6 +651,8 @@ private:
     Uint32 frameSlotIndex = 0;
     void createFrameSlottedBuffer(BufferHandle& alias, const BufferDesc& desc,
                                   const void* initData = nullptr, size_t initSize = 0);
+    // Replaces every slot of `alias` (contents are lost); creates it if absent.
+    void resizeFrameSlottedBuffer(BufferHandle& alias, const BufferDesc& desc);
 
     // Default textures
     TextureId defaultWhiteTexture = INVALID_TEXTURE_ID;
@@ -1183,7 +1193,7 @@ private:
     // draw. Off by default; toggle with setGpuDrivenCulling().
     ComputePipelineHandle gpuCullPipeline;
     ShaderHandle gpuCullShader;
-    BufferHandle gpuCullArgsBuffer;  // DrawCommand[MAX_INSTANCES], frame-slotted
+    BufferHandle gpuCullArgsBuffer;  // DrawCommand[instanceCapacity], frame-slotted
     // Frustum-only cull output for the GPU-driven pre-pass (Option A): runs
     // before the pre-pass (Hi-Z not built yet), so the depth pass draws indirect
     // instead of from the CPU-culled visibleDrawables. Same layout as
@@ -1198,7 +1208,7 @@ private:
     // can't go through both the vertex pipeline and mesh shaders):
     //   Off      - CPU cull + drawIndexed (default; existing path untouched)
     //   Indirect - compute cull (GpuCull.comp) -> per-object / MDI indirect draw
-    //   Meshlet  - task + mesh shaders (per-cluster cull + LOD); Phase C
+    //   Meshlet  - compute instance cull -> task + mesh shaders (per-cluster cull + LOD)
     // Hi-Z occlusion (below) is orthogonal and applies to whichever mode is active.
     enum class GpuDrivenMode { Off, Indirect, BindlessMDI, Meshlet };
     GpuDrivenMode gpuDrivenMode = GpuDrivenMode::Off;
@@ -1233,18 +1243,55 @@ private:
     bool gpuDrivenPrePassActive() const {
         if (!gpuDrivenPrePass) return false;
         return mdiLayoutActive() ||
-               (gpuDrivenMeshlet() && meshletPrePassPipeline.isValid());
+               (gpuDrivenMeshlet() && meshletPipelinesReady());
     }
-    // Meshlet draw path (task/mesh shaders): per-cluster frustum/cone cull +
-    // two-sphere cluster-LOD selection in the task stage, triangles expanded by
-    // the mesh stage, per-meshlet debug colors in the fragment (PBR parity is a
-    // follow-up). Selectable when the backend reports mesh-shader support.
-    static constexpr bool kMeshletDrawImplemented = true;
-    PipelineHandle meshletPipeline;
+    // Meshlet draw path. MeshletCull (compute) tests every instance against one
+    // view and appends a task record per 32 meshlets of the visible ones; each
+    // geometry pass is then two indirect mesh draws, whatever the instance count.
+    // The task stage culls per cluster (frustum, cone, cluster-LOD cut) and the
+    // mesh stage expands the survivors. Runs the pre-pass, the main pass and the
+    // shadow maps. Selectable when the backend reports mesh-shader support.
+    // [0] = single-sided, [1] = double-sided (no culling).
+    using MeshletPipelines = std::array<PipelineHandle, 2>;
+    MeshletPipelines meshletPipelines;
+    MeshletPipelines meshletPrePassPipelines;  // normal + albedo + depth
+    MeshletPipelines meshletShadowPipelines;   // depth only
+    MeshletPipelines meshletDebugPipelines;    // Vulkan; Metal uses shadeMode 1
     // Depth-test-less twin, bound while meshletDrawAll is on (debug): separates
     // "fragments depth-rejected against the PrePass" from "nothing rasterized".
     PipelineHandle meshletPipelineNoDepth;
-    ShaderHandle meshletTaskShader, meshletMeshShader, meshletFragShader;
+    ShaderHandle meshletTaskShader, meshletMeshShader, meshletFragShader, meshletDebugFragShader;
+    ShaderHandle meshletPrePassFragShader, meshletShadowFragShader;
+    ComputePipelineHandle meshletCullPipeline;
+    ShaderHandle meshletCullShader;
+
+    // One task list per geometry pass. Each holds two headers (the indirect draw
+    // arguments + record count of its single- and double-sided half), then the
+    // records; see MeshletCull.comp.
+    enum MeshletList : Uint32 { kListPrePass, kListMain, kListShadow0, kMeshletListCount = kListShadow0 + 4 };
+    enum MeshletViewIndex : Uint32 { kViewCamera, kViewShadow0, kMeshletViewCount = kViewShadow0 + 4 };
+    BufferHandle meshletTaskBuffer;    // uvec4[], kMeshletListCount lists, frame-slotted
+    BufferHandle meshletViewBuffer;    // MeshletView[kMeshletViewCount], frame-slotted
+    size_t meshletTaskBufferSize = 0;
+    size_t meshletListStride = 0;      // bytes per list this frame
+    Uint32 meshletDoubleSidedBase = 0; // first double-sided record of a list
+    bool meshletPipelinesReady() const {
+        return meshletCullPipeline.isValid() && meshletPipelines[0].isValid() &&
+               meshletPrePassPipelines[0].isValid() && meshletShadowPipelines[0].isValid();
+    }
+    // Meshlet mode is selected and everything it needs exists this frame.
+    bool meshletPathActive() const {
+        return gpuDrivenMeshlet() && meshletPipelinesReady() && totalInstanceCount > 0 &&
+               meshletBuffer.isValid() && meshletBoundsBuffer.isValid() && meshletVertexBuffer.isValid() &&
+               meshletTriangleBuffer.isValid() && mergedVertexBuffer.isValid();
+    }
+    void updateMeshletView(MeshletViewIndex view, const glm::mat4& viewProj);
+    void cullMeshlets(MeshletList list, MeshletViewIndex view, bool occlusion);
+    void drawMeshlets(MeshletList list, MeshletViewIndex view, const MeshletPipelines& pipelines, float threshold);
+    float meshletLodThreshold() const;
+    void createMeshletPipelines();
+    void bindMeshletCutout();                 // alpha-cutout inputs of the pre-pass / shadow fragments
+    void bindMeshletOcclusion(bool enabled);  // Metal object-stage Hi-Z inputs
     // Cluster-LOD screen-space error tolerance, in pixels. Larger = coarser
     // clusters selected sooner (fewer triangles); the task shader compares the
     // projected cluster error against this / screenHeight.
@@ -1302,15 +1349,6 @@ private:
     // neither shows => drawMeshThreadgroups / encoder-level.
     PipelineHandle meshletSyntheticPipeline;
     ShaderHandle meshletSyntheticShader;
-
-    // GPU-driven meshlet depth+normal pre-pass (Option A for the meshlet path):
-    // the SAME task+mesh shaders as the main meshlet pass, into the PrePass MRT
-    // (normal RGBA16F + albedo RGBA8 + depth) with a Less depth write. Reusing
-    // the mesh stage keeps the pre-pass and main pass on identical geometry — the
-    // meshlet twin of the indirect MDI pre-pass. Fragment is fragmentPrePass
-    // (Metal) / MeshletPrePass.frag (Vulkan).
-    PipelineHandle meshletPrePassPipeline;
-    ShaderHandle meshletPrePassFragShader;
 
     // Hi-Z occlusion culling (requires a GPU-driven mode). A depth pyramid built
     // from the PrePass depth; the cull compute rejects instances whose screen
@@ -1398,7 +1436,6 @@ private:
     BufferHandle meshletVertexBuffer;    // Uint32[]
     BufferHandle meshletTriangleBuffer;  // Uint8[] (padded to 4)
     BufferHandle meshletBoundsBuffer;    // MeshletBounds[]
-    BufferHandle meshMeshletRangeBuffer; // uvec2[meshId] = {meshletOffset, meshletCount}
     bool m_meshletsDirty = false;
     void ensureMeshletBuffers();  // (re)build meshlet GPU buffers from CPU data
 
@@ -1682,7 +1719,7 @@ private:
     // Configuration
     // ========================================================================
 
-    const Uint32 MAX_INSTANCES = 5000;// Increased for large scenes like Bistro (2911 instances)
+    static constexpr Uint32 MAX_MATERIALS = 5000;
     // Frames-in-flight comes from the RHI: rhi->getMaxFramesInFlight()
     const Uint32 MSAA_SAMPLE_COUNT = 4;
     Uint32 maxDirectionalLights = 4;
