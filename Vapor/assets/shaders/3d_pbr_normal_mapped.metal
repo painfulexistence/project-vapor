@@ -559,7 +559,7 @@ fragment float4 fragmentMain(
     float3 iblDiffuse  = float3(0.0);
     float3 iblSpecular = float3(0.0);
     if (material.iblEnabled > 0.5) {
-        CalculateIBL(norm, viewDir, surf, irradianceMap, prefilterMap, brdfLUT, iblDiffuse, iblSpecular);
+        CalculateIBL(norm, N, viewDir, surf, irradianceMap, prefilterMap, brdfLUT, iblDiffuse, iblSpecular);
         // Weather dims the baked environment under heavy cloud (from #80). Apply
         // at the source so both the diffuse branch and the specular composite
         // below carry it; RT reflection stays undimmed (it already reflects the

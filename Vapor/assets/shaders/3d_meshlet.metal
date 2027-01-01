@@ -804,7 +804,7 @@ fragment float4 fragmentMain(MeshletVertexOut in [[stage_in]],
     if (flags.gibsOn != 0u)
         result += gibsGI.sample(screenSampler, screenUV).rgb * surf.ao * screenAO;
     else if (material.iblEnabled > 0.5)
-        result += CalculateIBL(norm, viewDir, surf, irradianceMap, prefilterMap, brdfLUT) * screenAO * iblIntensity;
+        result += CalculateIBL(norm, N, viewDir, surf, irradianceMap, prefilterMap, brdfLUT) * screenAO * iblIntensity;
     else
         result += float3(0.03) * surf.ao * surf.color * screenAO;
 

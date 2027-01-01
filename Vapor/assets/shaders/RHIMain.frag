@@ -550,15 +550,25 @@ vec3 disneyBRDF(vec3 N, vec3 T, vec3 B, vec3 L, vec3 V, Surface s) {
 }
 
 // ── Image-based lighting (twin of Metal's CalculateIBL) ─────────────────────
-vec3 calculateIBL(vec3 N, vec3 V, Surface s, float ao) {
-    float NdotV = max(dot(N, V), 0.0);
+// A strongly mapped normal can face away from the viewer or mirror it below the
+// surface, where the environment is black. Light going down there bounces off
+// the surface again, so mirror it back up and return the normal that does that.
+vec3 reflectingNormal(vec3 N, vec3 Ng, vec3 V) {
+    vec3 R = reflect(-V, N);
+    float below = dot(R, Ng);
+    return below < 0.0 ? normalize(V + R - (2.0 * below - 1e-4) * Ng) : N;
+}
+
+vec3 calculateIBL(vec3 N, vec3 Ng, vec3 V, Surface s, float ao) {
+    vec3 Nr = reflectingNormal(N, Ng, V);
+    float NdotV = max(dot(Nr, V), 0.0);
     vec3 F0 = mix(vec3(0.04), s.color, s.metallic);
     vec3 F = fresnelSchlickRoughness(NdotV, F0, s.roughness);
     vec3 kD = (1.0 - F) * (1.0 - s.metallic);
     // Diffuse IBL
     vec3 diffuseIBL = texture(irradianceMap, N).rgb * s.color * kD;
     // Specular IBL (split-sum): prefiltered env by roughness + BRDF LUT
-    vec3 R = reflect(-V, N);
+    vec3 R = reflect(-V, Nr);
     const float MAX_REFLECTION_LOD = 4.0;
     vec3 prefiltered = textureLod(prefilterMap, R, s.roughness * MAX_REFLECTION_LOD).rgb;
     vec2 brdf = texture(brdfLut, vec2(NdotV, s.roughness)).rg;
@@ -586,6 +596,7 @@ void main() {
     vec3 emissive = srgbToLinear(texture(emissiveMap, fragUV).rgb * mat.emissiveFactor) * mat.emissiveStrength;
 
     // Normal mapping (fall back to the geometric normal when tangent is degenerate)
+    vec3 Ng = normalize(gl_FrontFacing ? worldNormal : -worldNormal);
     vec3 N = normalize(worldNormal);
     vec3 T = worldTangent.xyz;
     vec3 B;
@@ -721,7 +732,7 @@ void main() {
     // flat ambient floor. Screen-space AO darkens the indirect only.
     float screenAO = texture(texAO, gl_FragCoord.xy / max(screenSize, vec2(1.0))).r;
     if (mat.iblEnabled > 0.5) {
-        color += calculateIBL(N, V, surf, occlusion) * screenAO;
+        color += calculateIBL(N, Ng, V, surf, occlusion) * screenAO;
     } else {
         color += albedo * 0.03 * occlusion * screenAO;
     }
